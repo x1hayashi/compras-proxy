@@ -5,7 +5,7 @@ const crypto = require("crypto");
 const { sbGetAllIn } = require("./lib/sbGetAll");
 const { buscarCabecalhosSolicitacoes } = require("./lib/solicitacoes");
 const { criarResolvedorSetor, incluirSetorNome } = require("./lib/setores");
-const { normalizarObs } = require("./lib/obs");
+const { normalizarObs, obsDaCotacao } = require("./lib/obs");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -464,6 +464,7 @@ async function buscarHistorico(dataInicio, dataFim) {
     data: c.dataCotacao,
     cotador: funcMap.get(String(c.idFuncionarioCotador)) || null,
     responsavel: funcMap.get(String(c.idFuncionarioResponsavel)) || null,
+    observacao: obsDaCotacao(c),
   }]));
   const pedidoStatusMap = new Map((pedidos || []).map((p) => [String(p.idPedidoCompra), p.statusPedido]));
 
@@ -739,6 +740,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         pagamentoValorAberto: pedInfo ? pedInfo.pagamentoValorAberto : null,
         avulso: false,
         obs: normalizarObs(h.obs),
+        obsCotacao: cotInfo ? cotInfo.observacao : null,
       }, h.idSetor, nomeDoSetor));
     });
   });
@@ -879,6 +881,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         compradorPedido: null,
         responsavelPedido: null,
         avulso: true,
+        obsCotacao: obsDaCotacao(c),
       }, c.idSetor, nomeDoSetor);
     });
 
