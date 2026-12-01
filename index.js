@@ -4,6 +4,7 @@ const url    = require("url");
 const crypto = require("crypto");
 const { sbGetAllIn } = require("./lib/sbGetAll");
 const { buscarCabecalhosSolicitacoes } = require("./lib/solicitacoes");
+const { criarResolvedorSetor, incluirSetorNome } = require("./lib/setores");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -453,6 +454,8 @@ async function buscarHistorico(dataInicio, dataFim) {
 
   const funcMap = new Map((funcionarios || []).map((f) => [String(f.idFuncionario), f.nome]));
   const filialMap = new Map((filiais || []).map((f) => [String(f.idFilial), f.siglaFilial]));
+  // idSetor -> nomeSetor (setor de consumo), pro filtro "Setor de consumo" do Histórico
+  const nomeDoSetor = criarResolvedorSetor(CACHE.setores);
   const produtoMap = new Map(CACHE.produtos.map((p) => [String(p.idProduto), p]));
   const cotacaoStatusMap = new Map((cotacoes || []).map((c) => [String(c.idCotacao), c.status]));
   const cotacaoInfoMap = new Map((cotacoes || []).map((c) => [String(c.idCotacao), {
@@ -711,7 +714,7 @@ async function buscarHistorico(dataInicio, dataFim) {
       const idFichaCotacao = itensGrupo.map((it) => it.cotacaoIdFicha).find(Boolean) || null;
       let corSolic = corDoGrupo(grupo);
       if (grupo === "pedido_aprovado_aberto" && pedInfo && pedInfo.pagamentoPago) corSolic = "vermelho";
-      listaSolicitacoes.push({
+      listaSolicitacoes.push(incluirSetorNome({
         idSolicitacaoCompra: idPedidoAchado ? `${h.idSolicitacaoCompra}-p${idPedidoAchado}` : h.idSolicitacaoCompra,
         numeroSolicitacao: h.numeroSolicitacao,
         dataSolicitacao: h.dataSolicitacao,
@@ -734,7 +737,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         pagamentoPago: pedInfo ? pedInfo.pagamentoPago : null,
         pagamentoValorAberto: pedInfo ? pedInfo.pagamentoValorAberto : null,
         avulso: false,
-      });
+      }, h.idSetor, nomeDoSetor));
     });
   });
 
@@ -787,7 +790,7 @@ async function buscarHistorico(dataInicio, dataFim) {
             return preco ? preco.idFicha : null;
           }).find(Boolean) || null)
         : null;
-      return {
+      return incluirSetorNome({
         idSolicitacaoCompra: `pedido-${p.idPedidoCompra}`,
         numeroSolicitacao: null,
         dataSolicitacao: null,
@@ -810,7 +813,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         pagamentoPago: statusPg.pago,
         pagamentoValorAberto: statusPg.valorAberto,
         avulso: true,
-      };
+      }, p.idSetor, nomeDoSetor);
     });
 
   // ── Cotações criadas direto no GSB, sem vir de uma solicitação ──
@@ -854,7 +857,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         };
       });
       const idFichaCotacao = itensComPreco.map((it) => it.cotacaoIdFicha).find(Boolean) || null;
-      return {
+      return incluirSetorNome({
         idSolicitacaoCompra: `cotacao-${c.idCotacao}`,
         numeroSolicitacao: null,
         dataSolicitacao: null,
@@ -874,7 +877,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         compradorPedido: null,
         responsavelPedido: null,
         avulso: true,
-      };
+      }, c.idSetor, nomeDoSetor);
     });
 
   return listaSolicitacoes
