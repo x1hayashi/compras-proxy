@@ -8,6 +8,7 @@ const { criarResolvedorSetor, incluirSetorNome } = require("./lib/setores");
 const { normalizarObs, obsDaCotacao, obsDoPedido } = require("./lib/obs");
 const { destinosDoPedido } = require("./lib/destinos");
 const { completarCadeia, cruzaSemente } = require("./lib/historicoCadeia");
+const { marcarDuplicatas } = require("./lib/duplicatas");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -1235,13 +1236,13 @@ http.createServer(async (req, res) => {
         const dFim = fim ? formatarDataGSB(new Date(fim + "T00:00:00")) : formatarDataGSB(new Date());
         try {
           const dados = await buscarHistorico(dInicio, dFim);
-          return json(res, 200, aplicarEscopo(dados));
+          return json(res, 200, marcarDuplicatas(aplicarEscopo(dados)));
         } catch (e) {
           return json(res, 500, { error: "Erro ao buscar histórico: " + e.message });
         }
       }
       if (Date.now() - new Date(HIST_CACHE.atualizadoEm || 0).getTime() > 30 * 60 * 1000) atualizarHistorico();
-      return json(res, 200, aplicarEscopo(HIST_CACHE.data));
+      return json(res, 200, marcarDuplicatas(aplicarEscopo(HIST_CACHE.data)));
     }
 
     // ── PAGAMENTOS EM ABERTO (semana atual) — só quem tem acesso financeiro ──
