@@ -5,6 +5,7 @@ const crypto = require("crypto");
 const { sbGetAllIn } = require("./lib/sbGetAll");
 const { buscarCabecalhosSolicitacoes } = require("./lib/solicitacoes");
 const { criarResolvedorSetor, incluirSetorNome } = require("./lib/setores");
+const { normalizarObs } = require("./lib/obs");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -737,6 +738,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         pagamentoPago: pedInfo ? pedInfo.pagamentoPago : null,
         pagamentoValorAberto: pedInfo ? pedInfo.pagamentoValorAberto : null,
         avulso: false,
+        obs: normalizarObs(h.obs),
       }, h.idSetor, nomeDoSetor));
     });
   });
