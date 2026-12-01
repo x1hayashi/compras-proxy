@@ -7,6 +7,7 @@ const { buscarCabecalhosSolicitacoes } = require("./lib/solicitacoes");
 const { criarResolvedorSetor, incluirSetorNome } = require("./lib/setores");
 const { normalizarObs, obsDaCotacao, obsDoPedido } = require("./lib/obs");
 const { destinosDoPedido } = require("./lib/destinos");
+const { completarCadeia, cruzaSemente } = require("./lib/historicoCadeia");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -389,14 +390,6 @@ if (!DW_ATIVO) setInterval(atualizarPagamentos, 30 * 60 * 1000); // atualiza a c
 
 // ── HISTÓRICO DE SOLICITAÇÕES (direto do GSB) ──
 let HIST_CACHE = { data: [], atualizadoEm: null, atualizando: false };
-// A "busca ampliada" (órfão) refaz a busca inteira de ~15 meses em todas as tabelas — pesado em
-// memória. Alguns vínculos órfãos são permanentes (pedido antigo ainda em aberto, p.ex.) e disparariam
-// isso em TODA atualização (a cada 30 min), o que já causou estouro de heap no servidor. Por isso,
-// só permite repetir a busca ampliada no máximo 1x a cada 6h — nos ciclos intermediários, usa a
-// janela normal de 90 dias mesmo com órfão detectado (o item só fica "atrasado" por até 6h).
-let ULTIMA_BUSCA_AMPLIADA = 0;
-const INTERVALO_MIN_BUSCA_AMPLIADA = 6 * 60 * 60 * 1000;
-
 async function buscarHistorico(dataInicio, dataFim) {
   // pagamentos costuma ter data de documento bem diferente da data do pedido (parcelas, prazos etc.),
   // então busca numa janela bem mais larga que a do resto, pra não perder pagamento já quitado fora do período pedido
@@ -423,36 +416,31 @@ async function buscarHistorico(dataInicio, dataFim) {
   const unidadesFaturamentos = CACHE.unidadesFaturamentos;
   const fichas = CACHE.fichas;
 
-  // Um pedido/cotação recente pode apontar pra uma solicitação bem mais antiga (prazo de entrega
-  // longo, item que ficou meses cotando etc.) que não veio nessa janela de 90 dias. Só nesse caso
-  // (raro) refaz a busca de toda a cadeia (solicitação → cotação → pedido) numa janela mais larga —
-  // isso evita tanto perder o processo quanto ele aparecer "parado" numa etapa anterior por a
-  // cotação/pedido dele também não terem sido buscados na janela maior.
-  const idsConhecidos = new Set((itens || []).map((it) => String(it.idSolicitacaoCompraItem)));
-  const temOrfao =
-    (pedidosItens || []).some((pi) => pi.idSolicitacaoCompraItem && !idsConhecidos.has(String(pi.idSolicitacaoCompraItem))) ||
-    (cotacoesListas || []).some((cl) => cl.idSolicitacaoCompraItem && !idsConhecidos.has(String(cl.idSolicitacaoCompraItem)));
-
-  const podeAmpliarAgora = Date.now() - ULTIMA_BUSCA_AMPLIADA > INTERVALO_MIN_BUSCA_AMPLIADA;
-  if (temOrfao && !podeAmpliarAgora) {
-    console.log("Vínculo órfão detectado, mas busca ampliada foi pulada (rodou há menos de 6h) — evita sobrecarga de memória");
-  }
-  if (temOrfao && podeAmpliarAgora) {
-    ULTIMA_BUSCA_AMPLIADA = Date.now();
-    const dataInicioAmpliada = formatarDataGSB(somarDias(parseDataGSB(dataInicio), -365));
-    [headers, itens, cotacoes, cotacoesListas, cotacoesFornecedores, cotacoesProdutos, pedidos, pedidosItens, pedidosDestinacoes] = await Promise.all([
-      gsbGetSeguro(lerTabela("solicitacoescompras", dataInicioAmpliada, dataFim), "solicitacoescompras (busca ampliada)"),
-      gsbGetSeguro(lerTabela("solicitacoescomprasitens", dataInicioAmpliada, dataFim), "solicitacoescomprasitens (busca ampliada)"),
-      gsbGetSeguro(lerTabela("cotacoes", dataInicioAmpliada, dataFim), "cotacoes (busca ampliada)"),
-      gsbGetSeguro(lerTabela("cotacoeslistas", dataInicioAmpliada, dataFim), "cotacoeslistas (busca ampliada)"),
-      gsbGetSeguro(lerTabela("cotacoesfornecedores", dataInicioAmpliada, dataFim), "cotacoesfornecedores (busca ampliada)"),
-      gsbGetSeguro(lerTabela("cotacoesprodutos", dataInicioAmpliada, dataFim), "cotacoesprodutos (busca ampliada)"),
-      gsbGetSeguro(lerTabela("pedidoscompras", dataInicioAmpliada, dataFim), "pedidoscompras (busca ampliada)"),
-      gsbGetSeguro(lerTabela("pedidoscomprasitens", dataInicioAmpliada, dataFim), "pedidoscomprasitens (busca ampliada)"),
-      gsbGetSeguro(lerTabela("pedidoscomprasdestinacoes", dataInicioAmpliada, dataFim), "pedidoscomprasdestinacoes (busca ampliada)"),
-    ]);
-    console.log(`Vínculo órfão detectado — refeita a busca inteira de ${dataInicioAmpliada} até ${dataFim} (${(headers||[]).length} solicitações)`);
-  }
+  // Um pedido/cotação do período pode apontar pra solicitação/cotação bem mais antiga (e uma
+  // solicitação do período pode ter virado pedido depois). Fecha a cadeia pelos vínculos de id
+  // (lib/historicoCadeia): lê só as tabelas com buraco, em fatias de data novas, e fica só com as
+  // linhas vinculadas — sem trocar o dataset pela janela larga. Os cards só entram se cruzarem a
+  // semente (alguma etapa/id veio na busca do período).
+  const cadeia = await completarCadeia({
+    lerTabela: (nome, a, b, c, d) => gsbGetSeguro(lerTabela(nome, a, b, c, d), `${nome} (cadeia)`),
+    dados: {
+      solicitacoescompras: headers, solicitacoescomprasitens: itens, cotacoes, cotacoeslistas: cotacoesListas,
+      cotacoesfornecedores: cotacoesFornecedores, cotacoesprodutos: cotacoesProdutos, pedidoscompras: pedidos,
+      pedidoscomprasitens: pedidosItens, pedidoscomprasdestinacoes: pedidosDestinacoes,
+      pagamentos, notascomprasitens: notasComprasItens,
+    },
+    dataInicio, dataFim,
+    dwAtivo: DW_ATIVO,
+    faixaPagamentosLida: { ini: dataInicioPg, fim: dataFimPg },
+    log: (m) => console.log(m),
+  });
+  ({
+    solicitacoescompras: headers, solicitacoescomprasitens: itens, cotacoes, cotacoeslistas: cotacoesListas,
+    cotacoesfornecedores: cotacoesFornecedores, cotacoesprodutos: cotacoesProdutos, pedidoscompras: pedidos,
+    pedidoscomprasitens: pedidosItens, pedidoscomprasdestinacoes: pedidosDestinacoes,
+    pagamentos, notascomprasitens: notasComprasItens,
+  } = cadeia.dados);
+  const semente = cadeia.semente;
 
   const funcMap = new Map((funcionarios || []).map((f) => [String(f.idFuncionario), f.nome]));
   const filialMap = new Map((filiais || []).map((f) => [String(f.idFilial), f.siglaFilial]));
@@ -631,6 +619,7 @@ async function buscarHistorico(dataInicio, dataFim) {
     if (!cl.idSolicitacaoCompraItem) return;
     itemParaCotacao.set(String(cl.idSolicitacaoCompraItem), {
       idCotacao: cl.idCotacao,
+      idCotacaoLista: cl.idCotacaoLista,
       status: cotacaoStatusMap.get(String(cl.idCotacao)) || null,
     });
   });
@@ -651,6 +640,8 @@ async function buscarHistorico(dataInicio, dataFim) {
   });
 
   const itensPorSolic = {};
+  // item formatado do card -> {item da solicitação, lista de cotação, item de pedido} (pra checar a semente)
+  const idsDoItemFormatado = new Map();
   (itens || []).forEach((it) => {
     const st = strLower(it.status);
     const aprovado = st.startsWith("aprovad");
@@ -664,7 +655,7 @@ async function buscarHistorico(dataInicio, dataFim) {
     const precoCot = cot ? itemCotacaoPreco.get(`${cot.idCotacao}_${it.idProduto}`) : null;
     const propostasCot = cot ? (itemCotacaoTodasPropostas.get(`${cot.idCotacao}_${it.idProduto}`) || []) : [];
     const lista = (itensPorSolic[it.idSolicitacaoCompra] = itensPorSolic[it.idSolicitacaoCompra] || []);
-    lista.push({
+    const itemFormatado = {
       produto: (prod && prod.nome) || it.descricaoProduto,
       unidade: (prod && prod.unidade) || "",
       quantidade: aprovado ? (it.quantidadeAprovada || it.quantidade) : it.quantidade,
@@ -682,7 +673,13 @@ async function buscarHistorico(dataInicio, dataFim) {
       pedidoQuantidadePedida: ped ? ped.quantidadePedida : null,
       pedidoQuantidadeEntregue: ped ? ped.quantidadeEntregue : null,
       destino: ped ? destinoDoItemPedido(ped.idPedidoCompraItem) : null,
+    };
+    idsDoItemFormatado.set(itemFormatado, {
+      idSolicitacaoCompraItem: it.idSolicitacaoCompraItem,
+      idCotacaoLista: cot ? cot.idCotacaoLista : null,
+      idPedidoCompraItem: ped ? ped.idPedidoCompraItem : null,
     });
+    lista.push(itemFormatado);
   });
 
   function classificar(itensDaSolic) {
@@ -731,6 +728,16 @@ async function buscarHistorico(dataInicio, dataFim) {
       const grupo = classificar(itensGrupo);
       const idCotacaoAchado = itensGrupo.map((it) => it.idCotacao).find(Boolean) || null;
       const idPedidoAchado = chave === "__sem_pedido__" ? null : chave.slice(1);
+      // só entra se alguma etapa do card veio na busca do período (semente)
+      const idsItens = itensGrupo.map((it) => idsDoItemFormatado.get(it) || {});
+      if (!cruzaSemente(semente, {
+        solicitacoes: [h.idSolicitacaoCompra],
+        itensSolicitacao: idsItens.map((x) => x.idSolicitacaoCompraItem),
+        cotacoes: itensGrupo.map((it) => it.idCotacao),
+        cotacoesListas: idsItens.map((x) => x.idCotacaoLista),
+        pedidos: [idPedidoAchado],
+        pedidosItens: idsItens.map((x) => x.idPedidoCompraItem),
+      })) return;
       const cotInfo = idCotacaoAchado ? cotacaoInfoMap.get(String(idCotacaoAchado)) : null;
       const pedInfo = idPedidoAchado ? pedidoInfoMap.get(String(idPedidoAchado)) : null;
       const idFichaCotacao = itensGrupo.map((it) => it.cotacaoIdFicha).find(Boolean) || null;
@@ -777,6 +784,15 @@ async function buscarHistorico(dataInicio, dataFim) {
     .filter((p) => {
       const itensDoPedido = itensPorPedido[p.idPedidoCompra] || [];
       return itensDoPedido.length > 0 && itensDoPedido.every((pi) => !pi.idSolicitacaoCompraItem);
+    })
+    .filter((p) => {
+      const itensDoPedido = itensPorPedido[p.idPedidoCompra];
+      return cruzaSemente(semente, {
+        pedidos: [p.idPedidoCompra],
+        pedidosItens: itensDoPedido.map((pi) => pi.idPedidoCompraItem),
+        cotacoes: [p.idCotacao].concat(itensDoPedido.map((pi) => pi.idCotacaoLista && clParaCotacao.get(String(pi.idCotacaoLista)))),
+        cotacoesListas: itensDoPedido.map((pi) => pi.idCotacaoLista),
+      });
     })
     .map((p) => {
       const itensDoPedido = itensPorPedido[p.idPedidoCompra];
@@ -872,6 +888,10 @@ async function buscarHistorico(dataInicio, dataFim) {
       return { c, itensRestantes };
     })
     .filter(({ itensRestantes }) => itensRestantes.length > 0)
+    .filter(({ c, itensRestantes }) => cruzaSemente(semente, {
+      cotacoes: [c.idCotacao],
+      cotacoesListas: itensRestantes.map((it) => it.idCotacaoLista),
+    }))
     .map(({ c, itensRestantes }) => {
       const statusAprovado = strLower(c.status).startsWith("aprovad");
       const itensComPreco = itensRestantes.map((it) => {
@@ -1354,8 +1374,8 @@ http.createServer(async (req, res) => {
         let dataValida = null;
         if (dataRef) {
           // já sabemos a data exata do pedido (veio da tela de Pagamentos) — busca só perto dela,
-          // bem mais rápido. Se a solicitação de origem for muito mais antiga, a própria busca
-          // ampliada (órfão) do buscarHistorico já resolve isso sozinha.
+          // bem mais rápido. Se a solicitação de origem for muito mais antiga, o buscarHistorico
+          // segue os vínculos de id (lib/historicoCadeia) e traz a cadeia completa sozinho.
           const dataParte = dataRef.split(" ")[0].split("T")[0]; // remove hora, se vier junto (ex: "2026-09-02 00:00:00")
           const d = new Date(dataParte + "T00:00:00");
           if (!isNaN(d.getTime())) dataValida = d;
