@@ -6,6 +6,7 @@ const { sbGetAllIn } = require("./lib/sbGetAll");
 const { buscarCabecalhosSolicitacoes } = require("./lib/solicitacoes");
 const { criarResolvedorSetor, incluirSetorNome } = require("./lib/setores");
 const { normalizarObs, obsDaCotacao, obsDoPedido } = require("./lib/obs");
+const { destinosDoPedido } = require("./lib/destinos");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -515,6 +516,23 @@ async function buscarHistorico(dataInicio, dataFim) {
     return lista && lista.length ? lista.join("; ") : null;
   }
 
+  // idPedidoCompra -> [[destinos do item 1], [destinos do item 2], ...] (um elemento por idPedidoCompraItem)
+  const destinosPorItemDoPedido = new Map();
+  const itensPedidoVistos = new Set(); // cada idPedidoCompraItem conta uma vez
+  (pedidosItens || []).forEach((pi) => {
+    const idItem = String(pi.idPedidoCompraItem);
+    if (itensPedidoVistos.has(idItem)) return;
+    itensPedidoVistos.add(idItem);
+    const chave = String(pi.idPedidoCompra);
+    const lista = destinosPorItemDoPedido.get(chave) || [];
+    lista.push(destinoPorItemPedido.get(String(pi.idPedidoCompraItem)) || []);
+    destinosPorItemDoPedido.set(chave, lista);
+  });
+  // "📦 A, 🌱 B": destinos distintos do pedido, do mais frequente (em nº de itens) ao menos frequente.
+  function destinosTextoDoPedido(idPedidoCompra) {
+    return destinosDoPedido(destinosPorItemDoPedido.get(String(idPedidoCompra)) || []);
+  }
+
   // idUnidadeFaturamento -> idFicha (fornecedor)
   const unidadeFaturamentoParaFicha = new Map((unidadesFaturamentos || []).map((u) => [String(u.idUnidadeFaturamento), u.idFicha]));
   const fichaNomeMap = new Map((fichas || []).map((f) => [String(f.idFicha), f.razao]));
@@ -601,6 +619,7 @@ async function buscarHistorico(dataInicio, dataFim) {
       fornecedor: fornecedorDoPedido(p),
       pagamentoPago: statusPg.pago,
       pagamentoValorAberto: statusPg.valorAberto,
+      destinos: destinosTextoDoPedido(p.idPedidoCompra),
       observacao: obsDoPedido(p),
     }];
   }));
@@ -739,6 +758,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         fornecedorPedido: pedInfo ? pedInfo.fornecedor : null,
         pagamentoPago: pedInfo ? pedInfo.pagamentoPago : null,
         pagamentoValorAberto: pedInfo ? pedInfo.pagamentoValorAberto : null,
+        destinosPedido: pedInfo ? pedInfo.destinos : null,
         avulso: false,
         obs: normalizarObs(h.obs),
         obsCotacao: cotInfo ? cotInfo.observacao : null,
@@ -818,6 +838,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         fornecedorPedido: fornecedorDoPedido(p),
         pagamentoPago: statusPg.pago,
         pagamentoValorAberto: statusPg.valorAberto,
+        destinosPedido: destinosTextoDoPedido(p.idPedidoCompra),
         avulso: true,
         obsPedido: obsDoPedido(p),
       }, p.idSetor, nomeDoSetor);
