@@ -2,6 +2,7 @@ const http   = require("http");
 const https  = require("https");
 const url    = require("url");
 const crypto = require("crypto");
+const { sbGetAllIn } = require("./lib/sbGetAll");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -1355,9 +1356,9 @@ http.createServer(async (req, res) => {
       const cabecalhos = await sbGet("solicitacoescompras", `select=*${filtro}&order=criado_em.desc`);
       const ids = (cabecalhos || []).map((c) => c.id);
       let itens = [];
-      if (ids.length) itens = await sbGet("solicitacoescompras_itens", `solicitacao_id=in.(${ids.join(",")})`);
+      if (ids.length) itens = await sbGetAllIn(sbGet, "solicitacoescompras_itens", "solicitacao_id", ids);
       let anexos = [];
-      if (ids.length) anexos = await sbGet("solicitacoescompras_anexos", `solicitacao_id=in.(${ids.join(",")})&select=id,solicitacao_id,item_id,nome,tipo,tamanho,transcricao`);
+      if (ids.length) anexos = await sbGetAllIn(sbGet, "solicitacoescompras_anexos", "solicitacao_id", ids, "select=id,solicitacao_id,item_id,nome,tipo,tamanho,transcricao");
       const anexosPorItem = {};
       const anexosDaSolicitacao = {};
       (anexos || []).forEach((a) => {
