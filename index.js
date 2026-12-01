@@ -3,6 +3,7 @@ const https  = require("https");
 const url    = require("url");
 const crypto = require("crypto");
 const { sbGetAllIn } = require("./lib/sbGetAll");
+const { buscarCabecalhosSolicitacoes } = require("./lib/solicitacoes");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -1352,8 +1353,8 @@ http.createServer(async (req, res) => {
     if (req.method === "GET" && p === "/solicitacoes") {
       const user = await getSession(req);
       if (!user) return json(res, 401, { error: "Não autenticado" });
-      const filtro = escopoSomenteMeus(user, parsed.query) ? `&user_id=eq.${user.id}` : "";
-      const cabecalhos = await sbGet("solicitacoescompras", `select=*${filtro}&order=criado_em.desc`);
+      const userId = escopoSomenteMeus(user, parsed.query) ? user.id : undefined;
+      const cabecalhos = await buscarCabecalhosSolicitacoes(sbGet, { userId });
       const ids = (cabecalhos || []).map((c) => c.id);
       let itens = [];
       if (ids.length) itens = await sbGetAllIn(sbGet, "solicitacoescompras_itens", "solicitacao_id", ids);
