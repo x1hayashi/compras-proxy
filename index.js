@@ -530,7 +530,8 @@ async function buscarHistorico(dataInicio, dataFim) {
   const cotacaoFornecedorMap = new Map((cotacoesFornecedores || []).map((cf) => [String(cf.idCotacaoFornecedor), { idCotacao: cf.idCotacao, idFicha: cf.idFicha, observacao: cf.observacao || null }]));
   // "{idCotacao}_{idProduto}" -> {valorUnitario, valorTotal, idFicha} do item aprovado (fornecedor vencedor)
   const itemCotacaoPreco = new Map();
-  // "{idCotacao}_{idProduto}" -> [{idFicha, fornecedor, valorUnitario, valorTotal, aprovado}] — todas as propostas (vencedoras e não vencedoras)
+  // "{idCotacao}_{idProduto}" -> [{idCotacaoFornecedor, idFicha, fornecedor, valorUnitario, valorTotal, aprovado, observacao, marcaObservacao}]
+  // — todas as propostas (vencedoras e não vencedoras). Um fornecedor pode ter 2+ propostas (marcas): o front separa por idCotacaoFornecedor.
   const itemCotacaoTodasPropostas = new Map();
   (cotacoesProdutos || []).forEach((cp) => {
     const cf = cotacaoFornecedorMap.get(String(cp.idCotacaoFornecedor));
@@ -538,6 +539,7 @@ async function buscarHistorico(dataInicio, dataFim) {
     const key = `${cf.idCotacao}_${cp.idProduto}`;
     const aprovado = strLower(cp.statusAprovado).startsWith("aprovad");
     const proposta = {
+      idCotacaoFornecedor: cp.idCotacaoFornecedor,
       idFicha: cf.idFicha,
       fornecedor: fichaNomeMap.get(String(cf.idFicha)) || null,
       valorUnitario: cp.valorUnitario,
