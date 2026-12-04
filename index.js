@@ -2,6 +2,7 @@ const http   = require("http");
 const https  = require("https");
 const url    = require("url");
 const crypto = require("crypto");
+const zlib   = require("zlib");
 const { sbGetAllIn } = require("./lib/sbGetAll");
 const { buscarCabecalhosSolicitacoes } = require("./lib/solicitacoes");
 const { criarResolvedorSetor, incluirSetorNome } = require("./lib/setores");
@@ -9,6 +10,7 @@ const { normalizarObs, obsDaCotacao, obsDoPedido } = require("./lib/obs");
 const { destinosDoPedido } = require("./lib/destinos");
 const { completarCadeia, cruzaSemente } = require("./lib/historicoCadeia");
 const { marcarDuplicatas } = require("./lib/duplicatas");
+const estoque = require("./lib/estoque");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -86,14 +88,14 @@ const DW_URL_RAW = process.env.DW_SUPABASE_URL;
 const DW_KEY = process.env.DW_SUPABASE_KEY;
 const DW_HOSTNAME = DW_URL_RAW ? DW_URL_RAW.replace(/^https?:\/\//, "").split("/")[0] : "";
 const DW_ATIVO = !!(DW_HOSTNAME && DW_KEY);
-function dwRpc(fn, args) {
+function dwRpc(fn, args, timeoutMs = 20000) {
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(args || {});
     const req = https.request({
       hostname: DW_HOSTNAME,
       path: `/rest/v1/rpc/${fn}`,
       method: "POST",
-      timeout: 20000,
+      timeout: timeoutMs,
       headers: {
         apikey: DW_KEY,
         Authorization: `Bearer ${DW_KEY}`,
@@ -1075,6 +1077,40 @@ function json(res, status, obj) {
   });
   res.end(JSON.stringify(obj));
 }
+// Igual a json(), mas comprime com gzip quando o cliente aceita (respostas grandes, ex.: estoque).
+function jsonGzip(req, res, status, obj) {
+  const corpo = JSON.stringify(obj);
+  const aceita = /\bgzip\b/i.test(String(req.headers["accept-encoding"] || ""));
+  if (!aceita) return json(res, status, obj);
+  const buf = zlib.gzipSync(corpo);
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+    "Content-Encoding": "gzip",
+    "Vary": "Accept-Encoding",
+    "Content-Length": buf.length,
+  });
+  res.end(buf);
+}
+
+// ── ESTOQUE (itens de uso, Kardex Produto via DW) ──────────
+// Foto de saldos em cache (10 min); uma busca compartilhada entre requisições simultâneas.
+const ESTOQUE_CACHE = estoque.criarCacheSaldos({
+  buscar: () => dwRpc("app_estoque_saldos", {
+    p_excluir_grupos: estoque.IDS_GRUPOS_FORA_DE_USO,
+    p_dias_consumo: estoque.DIAS_CONSUMO,
+  }, 90000),
+});
+function msgCurtaErroDw(e) {
+  const m = String((e && e.message) || "falha desconhecida");
+  if (/timeout/i.test(m)) return "tempo esgotado";
+  const st = m.match(/^DW (\d{3})/);
+  if (st) return `DW respondeu ${st[1]}`;
+  return m.replace(/https?:\/\/\S+/g, "").slice(0, 120);
+}
+
 function readBody(req) {
   return new Promise((resolve) => {
     let b = "";
@@ -1311,6 +1347,63 @@ http.createServer(async (req, res) => {
         });
       } catch (e) {
         return json(res, 500, { error: "Erro: " + e.message });
+      }
+    }
+
+    // ── ESTOQUE DE USO (Kardex Produto) ──────────────────────
+    // Acesso: qualquer usuário logado (mesmo critério dos outros /gsb/*).
+    // Para restringir (ex.: só admin/financeiro), checar user.admin / user.acesso_financeiro aqui e no extrato.
+    if (req.method === "GET" && p === "/gsb/estoque/saldos") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      if (!DW_ATIVO) return json(res, 503, { error: "Base de estoque indisponível" });
+      let foto;
+      try {
+        foto = await ESTOQUE_CACHE.obter();
+      } catch (e) {
+        console.error("Erro ao buscar estoque no DW:", msgCurtaErroDw(e));
+        return json(res, 502, { error: "Erro ao buscar estoque: " + msgCurtaErroDw(e) });
+      }
+      return jsonGzip(req, res, 200, {
+        atualizadoEm: foto.atualizadoEm,
+        desatualizado: foto.desatualizado,
+        diasConsumo: estoque.DIAS_CONSUMO,
+        gruposExcluidos: estoque.GRUPOS_FORA_DE_USO.map((g) => ({ id: g.id, nome: g.nome })),
+        itens: foto.itens,
+      });
+    }
+
+    if (req.method === "GET" && p === "/gsb/estoque/extrato") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      const prm = estoque.validarParamsExtrato(parsed.query);
+      if (!prm.ok) return json(res, 400, { error: "Parâmetros inválidos: " + prm.erro });
+      if (!DW_ATIVO) return json(res, 503, { error: "Base de estoque indisponível" });
+      let foto;
+      try {
+        foto = await ESTOQUE_CACHE.obter();
+      } catch (e) {
+        return json(res, 502, { error: "Erro ao buscar estoque: " + msgCurtaErroDw(e) });
+      }
+      // Só lê kardex de itens que estão na foto de uso (fora do filtro de uso → 404).
+      if (!foto.chaves.has(estoque.chaveItem(prm.filial, prm.local, prm.produto))) {
+        return json(res, 404, { error: "Item não encontrado no estoque de uso" });
+      }
+      try {
+        const linhas = await dwRpc("app_estoque_extrato", {
+          p_filial: prm.filial,
+          p_local: prm.local,
+          p_produto: prm.produto,
+          p_ini: prm.inicio,
+          p_fim: prm.fim,
+        });
+        return jsonGzip(req, res, 200, {
+          filial: prm.filial, local: prm.local, produto: prm.produto,
+          itens: Array.isArray(linhas) ? linhas : [],
+        });
+      } catch (e) {
+        console.error("Erro ao buscar extrato no DW:", msgCurtaErroDw(e));
+        return json(res, 502, { error: "Erro ao buscar extrato: " + msgCurtaErroDw(e) });
       }
     }
 
