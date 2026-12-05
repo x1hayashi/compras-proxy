@@ -40,6 +40,7 @@ A fonte da verdade é `lib/rotasEssenciais.js` (a checagem usa exatamente essa l
 - `DELETE /gsb/vinculo-solicitacao`
 - `PUT /gsb/vinculo-descarte`
 - `DELETE /gsb/vinculo-descarte`
+- `GET /gsb/historico-vinculos`
 - `GET /admin/debug-pagamentos`
 - `GET /gsb/estoque/saldos`
 - `GET /gsb/estoque/extrato`
@@ -84,3 +85,16 @@ lista **no mesmo commit**. Rota nova importante: acrescente nos dois.
 - Histórico: período padrão (`periodoEhPadrao`, ±1 dia) sai do `HIST_CACHE`; períodos customizados
   ficam 5 min em cache (6 entradas); `marcarDuplicatas(aplicarEscopo(…))` memoizado por versão + escopo.
   Decisões de duplicidade e vínculos do app continuam aplicados a cada resposta.
+
+## Histórico GSB no card vinculado (`GET /gsb/historico-vinculos?ids=101,102&filial=HGO`)
+- Lógica pura em `lib/historicoNoCard.js` (testada em `test/historicoNoCard.test.js`): casa o pedido do app com
+  os cards do Histórico pelo id base (sem id: nº + filial; nunca outra filial), junta os cards `123-pX`, etapa mais
+  adiantada (`NOMES_ETAPA`), pedidos, % entregue, valores, pagamento, notas (`notasPedido`, só campos que existirem
+  em `notascomprasitens`) e `linhaDoTempo`. Sem propostas nem anexos.
+- Sessão obrigatória, não exige admin. Lê só os ids pedidos (até 100) que o usuário vê (`escopoSomenteMeus` →
+  `user_id`), da filial pedida e com vínculo. Sem admin/`acesso_financeiro`: sem valores nem pagamento.
+- Fonte: `HIST_CACHE` (90 dias). Cache vazio → dispara `atualizarHistorico()` e responde `carregando:true` +
+  `pendentes`. Fora do cache: UMA busca `buscarHistorico` na janela ref−30…ref+120 dias (até ~18 meses),
+  memoizada 5 min (`HIST_VINCULOS_FALLBACK`); não achou → `naoEncontrados`.
+- Resposta em cache 60 s (`CACHE_HIST_VINCULOS`), limpo junto com `CACHE_SOLICITACOES` (gravações de
+  solicitações e de `/gsb/vinculo-solicitacao`).

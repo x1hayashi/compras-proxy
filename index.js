@@ -18,6 +18,7 @@ const { enviarJson } = require("./lib/resposta");
 const { criarCacheTtl } = require("./lib/cacheTtl");
 const { criarCacheSessao } = require("./lib/cacheSessao");
 const { periodoEhPadrao } = require("./lib/periodoHistorico");
+const historicoNoCard = require("./lib/historicoNoCard");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -599,6 +600,8 @@ async function buscarHistorico(dataInicio, dataFim) {
     lista.add(String(idPedido));
     notaParaPedidos.set(chave, lista);
   });
+  // idPedidoCompra -> [{ numero, data }] das notas fiscais (só campos que existirem na linha)
+  const notasDoPedidoMap = historicoNoCard.notasPorPedido(notasComprasItens, pedidoCompraItemParaPedido);
 
   const pagamentoPorPedido = new Map();
   (pagamentos || []).forEach((pg) => {
@@ -636,6 +639,7 @@ async function buscarHistorico(dataInicio, dataFim) {
       idFicha: idFichaDoPedido(p),
       pagamentoPago: statusPg.pago,
       pagamentoValorAberto: statusPg.valorAberto,
+      notas: notasDoPedidoMap.get(String(p.idPedidoCompra)) || [],
       destinos: destinosTextoDoPedido(p.idPedidoCompra),
       observacao: obsDoPedido(p),
     }];
@@ -796,6 +800,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         idFichaPedido: pedInfo ? pedInfo.idFicha : null,
         pagamentoPago: pedInfo ? pedInfo.pagamentoPago : null,
         pagamentoValorAberto: pedInfo ? pedInfo.pagamentoValorAberto : null,
+        notasPedido: pedInfo && pedInfo.notas.length ? pedInfo.notas : null,
         destinosPedido: pedInfo ? pedInfo.destinos : null,
         avulso: false,
         obs: normalizarObs(h.obs),
@@ -1208,6 +1213,11 @@ async function buscarPedidoApp(idApp) {
 // GET /solicitacoes: cache de 20 s por escopo (chave = id do usuário em "Minhas" ou "todas"),
 // requisições simultâneas compartilham a busca; limpo em qualquer gravação (ver início do servidor).
 const CACHE_SOLICITACOES = criarCacheTtl({ ttlMs: 20 * 1000, max: 200 });
+// GET /gsb/historico-vinculos: resposta 60 s (chave = ids + escopo + filial + financeiro + versão do HIST_CACHE),
+// limpa junto com CACHE_SOLICITACOES (gravações de solicitações e do vínculo). Fallback (fora dos 90 dias):
+// uma busca por janela, 5 min, poucas entradas.
+const CACHE_HIST_VINCULOS = criarCacheTtl({ ttlMs: 60 * 1000, max: 100 });
+const HIST_VINCULOS_FALLBACK = criarCacheTtl({ ttlMs: 5 * 60 * 1000, max: 4 });
 
 function readBody(req) {
   return new Promise((resolve) => {
@@ -1229,6 +1239,8 @@ const servidor = http.createServer(async (req, res) => {
   if ((req.method === "PUT" || req.method === "DELETE") && p.startsWith("/admin/usuarios/")) invalidar.push(SESSOES);
   if (req.method !== "GET" && req.method !== "OPTIONS" &&
       (p.startsWith("/solicitacoes") || p.startsWith("/anexos") || p === "/gsb/vinculo-solicitacao")) invalidar.push(CACHE_SOLICITACOES);
+  if (req.method !== "GET" && req.method !== "OPTIONS" &&
+      (p.startsWith("/solicitacoes") || p === "/gsb/vinculo-solicitacao")) invalidar.push(CACHE_HIST_VINCULOS);
   if (invalidar.length) {
     invalidar.forEach((c) => c.limpar());
     res.on("finish", () => invalidar.forEach((c) => c.limpar()));
@@ -1405,6 +1417,46 @@ const servidor = http.createServer(async (req, res) => {
       const base = await cardsComDuplicatas(HIST_CACHE.atualizadoEm ? `c${HIST_CACHE.atualizadoEm}` : null, dadosPadrao);
       const dec = await carregarDecisoesDuplicidade();
       return json(res, 200, await aplicarVinculosHistorico(decisoesDup.aplicarDecisoes(base, dec.lista)));
+    }
+
+    // ── HISTÓRICO GSB NO CARD do pedido do app vinculado (qualquer usuário logado; só os pedidos que ele vê) ──
+    if (req.method === "GET" && p === "/gsb/historico-vinculos") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      const ids = historicoNoCard.lerIdsApp(parsed.query.ids, vinculoGsb.validarIdApp);
+      if (!ids) return json(res, 400, { error: `Informe ids (pedidos do app) separados por vírgula, até ${historicoNoCard.MAX_IDS}.` });
+      const podeVerFinanceiro = !!(user.admin || user.acesso_financeiro);
+      const somenteMeus = escopoSomenteMeus(user, parsed.query);
+      const filialPedida = String(parsed.query.filial || "").toUpperCase();
+      const filial = FILIAIS_PERMITIDAS.includes(filialPedida) ? filialPedida : "";
+      const cacheCarregado = !!HIST_CACHE.atualizadoEm;
+      if (!cacheCarregado) atualizarHistorico();   // não bloqueia: o front tenta de novo
+      else if (Date.now() - new Date(HIST_CACHE.atualizadoEm).getTime() > 30 * 60 * 1000) atualizarHistorico();
+      const chave = historicoNoCard.chaveCacheVinculos({ ids, userId: user.id, somenteMeus, filial, podeVerFinanceiro,
+        versao: HIST_CACHE.atualizadoEm });
+      try {
+        const out = await CACHE_HIST_VINCULOS.obter(chave, async () => {
+          const filtroUser = somenteMeus ? `&user_id=eq.${encodeURIComponent(user.id)}` : "";
+          const linhas = (await sbGet("solicitacoescompras",
+            `id=in.(${ids.join(",")})&select=id,status,filial_sigla,filial_nome,numero_solicitacao_gsb,id_solicitacao_compra_gsb,user_id,data_solicitacao,criado_em${filtroUser}`)) || [];
+          const visiveis = linhas.filter((l) => (!somenteMeus || String(l.user_id) === String(user.id))
+            && (!filial || vinculoGsb.filialDoApp(l) === filial));
+          const r = await historicoNoCard.montarHistoricoVinculos({
+            linhasApp: visiveis,
+            cards: HIST_CACHE.data,
+            cacheCarregado,
+            hojeIso: formatarDataISO(new Date()),
+            podeVerFinanceiro,
+            buscarJanela: (ini, fim) => HIST_VINCULOS_FALLBACK.obter(`${ini}|${fim}`,
+              () => buscarHistorico(formatarDataGSB(parseDataGSB(ini)), formatarDataGSB(parseDataGSB(fim)))),
+          });
+          return { ...r, atualizadoEm: HIST_CACHE.atualizadoEm };
+        }, { validade: (v) => (v && v.carregando ? 0 : Date.now() + 60 * 1000) });
+        return json(res, 200, out);
+      } catch (e) {
+        console.error("Falha ao montar o histórico GSB dos vínculos");
+        return json(res, 502, { error: "Não foi possível buscar o histórico do GSB agora." });
+      }
     }
 
     // ── DECISÕES SOBRE POSSÍVEIS DUPLICIDADES (qualquer usuário logado; vale para todos) ──
