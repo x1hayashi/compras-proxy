@@ -668,6 +668,7 @@ async function buscarHistorico(dataInicio, dataFim) {
     const lista = (itensPorSolic[it.idSolicitacaoCompra] = itensPorSolic[it.idSolicitacaoCompra] || []);
     const itemFormatado = {
       produto: (prod && prod.nome) || it.descricaoProduto,
+      idProduto: it.idProduto != null ? it.idProduto : null,
       unidade: (prod && prod.unidade) || "",
       quantidade: aprovado ? (it.quantidadeAprovada || it.quantidade) : it.quantidade,
       status: it.status,
@@ -811,6 +812,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         const prod = produtoMap.get(String(pi.idProduto));
         return {
           produto: (prod && prod.nome) || `Produto ${pi.idProduto}`,
+          idProduto: pi.idProduto != null ? pi.idProduto : null,
           unidade: (prod && prod.unidade) || "",
           quantidade: pi.quantidade,
           valorUnitario: pi.valorUnitario,
