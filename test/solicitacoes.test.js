@@ -61,7 +61,7 @@ test("cabeçalhos: com mais de 1000, todas as páginas são unidas na ordem cria
   assert.strictEqual(r.length, N);
   assert.strictEqual(new Set(r.map((c) => c.id)).size, N); // sem duplicados entre páginas
   assert.deepStrictEqual(r.map((c) => c.id), ordemEsperada(cabecalhos));
-  assert.deepStrictEqual(chamadas.map((c) => new URLSearchParams(c.query).get("offset")), ["0", "1000", "2000"]);
+  assert.deepStrictEqual(chamadas.map((c) => new URLSearchParams(c.query).get("offset")), ["0", "1000", "2000", "3000", "4000"]); // 1ª sozinha + lote paralelo de 4
 });
 
 test("cabeçalhos: filtro do usuário (escopo 'Minhas') vai em todas as páginas", async () => {

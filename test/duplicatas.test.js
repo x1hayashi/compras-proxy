@@ -216,8 +216,13 @@ test("index.js: /gsb/historico-solicitacoes aplica marcarDuplicatas depois de ap
   const fim = fonte.indexOf("if (req.method", ini + 10);
   const bloco = fonte.slice(ini, fim > ini ? fim : undefined);
   // decisões aplicadas DEPOIS de marcarDuplicatas, a cada resposta (fora do HIST_CACHE); vínculos do app por último
-  temNoIndex(bloco, /return json\(res, 200, await aplicarVinculosHistorico\(decisoesDup\.aplicarDecisoes\(marcarDuplicatas\(aplicarEscopo\(dados\)\), dec\.lista\)\)\);/);
-  temNoIndex(bloco, /return json\(res, 200, await aplicarVinculosHistorico\(decisoesDup\.aplicarDecisoes\(marcarDuplicatas\(aplicarEscopo\(HIST_CACHE\.data\)\), dec\.lista\)\)\);/);
+  // marcarDuplicatas(aplicarEscopo(...)) é memoizado (mesmo resultado); decisões e vínculos a cada resposta
+  temNoIndex(bloco, /HIST_MEMO_DUP\.obter\([^\n]*\(\) => marcarDuplicatas\(aplicarEscopo\(dados\)\)\)/);
+  temNoIndex(bloco, /Promise\.resolve\(marcarDuplicatas\(aplicarEscopo\(dados\)\)\)/);
+  temNoIndex(bloco, /cardsComDuplicatas\(ent\.id != null \? `p\$\{ent\.id\}` : null, ent\.valor\)/);
+  temNoIndex(bloco, /const dadosPadrao = HIST_CACHE\.data;/);
+  const retornos = bloco.match(/return json\(res, 200, await aplicarVinculosHistorico\(decisoesDup\.aplicarDecisoes\(base, dec\.lista\)\)\);/g) || [];
+  assert.strictEqual(retornos.length, 2, "os dois retornos aplicam decisões e vínculos");
   naoTemNoIndex(bloco, /json\(res, 200, aplicarEscopo\(/);
   naoTemNoIndex(bloco, /aplicarEscopo\(marcarDuplicatas\(/);
 });

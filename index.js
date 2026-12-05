@@ -4,7 +4,7 @@ const url    = require("url");
 const crypto = require("crypto");
 const zlib   = require("zlib");
 const { sbGetAll, sbGetAllIn } = require("./lib/sbGetAll");
-const { buscarCabecalhosSolicitacoes } = require("./lib/solicitacoes");
+const { buscarCabecalhosSolicitacoes, montarSolicitacoes, chaveCacheSolicitacoes } = require("./lib/solicitacoes");
 const { criarResolvedorSetor, incluirSetorNome } = require("./lib/setores");
 const { normalizarObs, obsDaCotacao, obsDoPedido } = require("./lib/obs");
 const { destinosDoPedido } = require("./lib/destinos");
@@ -14,6 +14,10 @@ const decisoesDup = require("./lib/decisoesDuplicidade");
 const vinculoGsb = require("./lib/vinculoGsb");
 const estoque = require("./lib/estoque");
 const { idsCobrancaCartao, pagamentoCartaoAberto, grupoPedidoEntregue } = require("./lib/cobrancaCartao");
+const { enviarJson } = require("./lib/resposta");
+const { criarCacheTtl } = require("./lib/cacheTtl");
+const { criarCacheSessao } = require("./lib/cacheSessao");
+const { periodoEhPadrao } = require("./lib/periodoHistorico");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -202,15 +206,19 @@ async function removerArquivosStorage(caminhos) {
 function sha256(s) { return crypto.createHash("sha256").update(s + "gsb2026").digest("hex"); }
 function limparWhats(w) { return (w || "").replace(/\D/g, ""); }
 
+// Sessão em cache (30 s, respeita expira_em; limpo no login e ao alterar/excluir usuário).
+// Devolve cópia rasa do usuário a cada chamada.
+const SESSOES = criarCacheSessao({
+  buscarSessao: async (token) => {
+    const rows = await sbGet("sessoes", `token=eq.${token}&select=*,usuarios(*)`);
+    return (rows && rows[0]) || null;
+  },
+});
 async function getSession(req) {
   const authH = req.headers["authorization"] || "";
   const token = authH.startsWith("Bearer ") ? authH.slice(7) : null;
   if (!token) return null;
-  const rows = await sbGet("sessoes", `token=eq.${token}&select=*,usuarios(*)`);
-  if (!rows || !rows[0]) return null;
-  const sess = rows[0];
-  if (new Date(sess.expira_em) < new Date()) return null;
-  return sess.usuarios;
+  return SESSOES.obter(token);
 }
 
 // ── GSB (GET only) ─────────────────────────────────────────
@@ -396,6 +404,10 @@ if (!DW_ATIVO) setInterval(atualizarPagamentos, 30 * 60 * 1000); // atualiza a c
 
 // ── HISTÓRICO DE SOLICITAÇÕES (direto do GSB) ──
 let HIST_CACHE = { data: [], atualizadoEm: null, atualizando: false };
+// Períodos customizados do Histórico: 5 min, até 6 períodos (chave "inicio|fim"), busca compartilhada.
+const HIST_PERIODO_CACHE = criarCacheTtl({ ttlMs: 5 * 60 * 1000, max: 6 });
+// marcarDuplicatas(aplicarEscopo(...)) por versão dos dados + escopo; a versão muda quando os dados mudam.
+const HIST_MEMO_DUP = criarCacheTtl({ ttlMs: 60 * 60 * 1000, max: 20 });
 async function buscarHistorico(dataInicio, dataFim) {
   // pagamentos costuma ter data de documento bem diferente da data do pedido (parcelas, prazos etc.),
   // então busca numa janela bem mais larga que a do resto, pra não perder pagamento já quitado fora do período pedido
@@ -1084,31 +1096,14 @@ async function atualizarHistorico() {
 // (chamadas de inicialização feitas no bloco async no topo do arquivo)
 
 // ── HELPERS HTTP ───────────────────────────────────────────
+// JSON com CORS + Server-Timing; gzip (assíncrono) quando o cliente aceita e o corpo tem ≥ 1 KB.
+// Loga requisição lenta (> 1,5 s) só com método + caminho. Ver lib/resposta.js.
 function json(res, status, obj) {
-  res.writeHead(status, {
-    "Content-Type": "application/json",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-  });
-  res.end(JSON.stringify(obj));
+  return enviarJson(res.req || {}, res, status, obj);
 }
-// Igual a json(), mas comprime com gzip quando o cliente aceita (respostas grandes, ex.: estoque).
+// Mantido por compatibilidade (estoque): json() já comprime.
 function jsonGzip(req, res, status, obj) {
-  const corpo = JSON.stringify(obj);
-  const aceita = /\bgzip\b/i.test(String(req.headers["accept-encoding"] || ""));
-  if (!aceita) return json(res, status, obj);
-  const buf = zlib.gzipSync(corpo);
-  res.writeHead(status, {
-    "Content-Type": "application/json",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
-    "Content-Encoding": "gzip",
-    "Vary": "Accept-Encoding",
-    "Content-Length": buf.length,
-  });
-  res.end(buf);
+  return json(res, status, obj);
 }
 
 // ── ESTOQUE (itens de uso, Kardex Produto via DW) ──────────
@@ -1210,6 +1205,10 @@ async function buscarPedidoApp(idApp) {
   return (rows && rows[0]) || null;
 }
 
+// GET /solicitacoes: cache de 20 s por escopo (chave = id do usuário em "Minhas" ou "todas"),
+// requisições simultâneas compartilham a busca; limpo em qualquer gravação (ver início do servidor).
+const CACHE_SOLICITACOES = criarCacheTtl({ ttlMs: 20 * 1000, max: 200 });
+
 function readBody(req) {
   return new Promise((resolve) => {
     let b = "";
@@ -1220,8 +1219,20 @@ function readBody(req) {
 
 // ── SERVER ─────────────────────────────────────────────────
 const servidor = http.createServer(async (req, res) => {
+  req.inicioMs = Date.now();
+  if (!res.req) res.req = req;
   const parsed = url.parse(req.url, true);
   const p = parsed.pathname;
+  // Caches curtos: limpos antes e depois (ao terminar a resposta) de qualquer gravação que os afete.
+  const invalidar = [];
+  if (req.method === "POST" && p === "/login") invalidar.push(SESSOES);
+  if ((req.method === "PUT" || req.method === "DELETE") && p.startsWith("/admin/usuarios/")) invalidar.push(SESSOES);
+  if (req.method !== "GET" && req.method !== "OPTIONS" &&
+      (p.startsWith("/solicitacoes") || p.startsWith("/anexos") || p === "/gsb/vinculo-solicitacao")) invalidar.push(CACHE_SOLICITACOES);
+  if (invalidar.length) {
+    invalidar.forEach((c) => c.limpar());
+    res.on("finish", () => invalidar.forEach((c) => c.limpar()));
+  }
 
   if (req.method === "OPTIONS") return json(res, 200, {});
 
@@ -1366,22 +1377,34 @@ const servidor = http.createServer(async (req, res) => {
         if (somenteMeus) out = out.filter((s) => solicitacaoEhDoUsuario(s, user));
         return removerDadosFinanceiros(out);
       }
+      // marcarDuplicatas(aplicarEscopo(...)) memoizado por versão dos dados + escopo (mesmo resultado);
+      // decisões de duplicidade e vínculos do app continuam aplicados a cada resposta.
+      const chaveEscopo = [filialPedida, somenteMeus ? `u:${user.id}|${user.nome}|${user.id_funcionario_gsb || ""}|${CACHE.atualizadoEm || ""}` : "todos",
+        podeVerFinanceiro ? "fin" : "sem-fin"].join("|");
+      const cardsComDuplicatas = (versao, dados) => (versao
+        ? HIST_MEMO_DUP.obter(`${versao}|${chaveEscopo}`, () => marcarDuplicatas(aplicarEscopo(dados)))
+        : Promise.resolve(marcarDuplicatas(aplicarEscopo(dados))));
       const { inicio, fim } = parsed.query;
-      if (inicio || fim) {
-        // período customizado: busca ao vivo, não usa o cache padrão de 90 dias
+      const usarCachePadrao = !(inicio || fim) || (periodoEhPadrao(inicio, fim) && HIST_CACHE.atualizadoEm);
+      if (!usarCachePadrao) {
+        // período customizado (ou cache padrão ainda vazio): busca ao vivo, com cache curto por período
+        if (!HIST_CACHE.atualizadoEm && periodoEhPadrao(inicio, fim)) atualizarHistorico();
         const dInicio = inicio ? formatarDataGSB(new Date(inicio + "T00:00:00")) : formatarDataGSB(new Date(Date.now() - 90 * 24 * 60 * 60 * 1000));
         const dFim = fim ? formatarDataGSB(new Date(fim + "T00:00:00")) : formatarDataGSB(new Date());
         try {
-          const dados = await buscarHistorico(dInicio, dFim);
+          const ent = await HIST_PERIODO_CACHE.obterEntrada(`${inicio || ""}|${fim || ""}`, () => buscarHistorico(dInicio, dFim));
+          const base = await cardsComDuplicatas(ent.id != null ? `p${ent.id}` : null, ent.valor);
           const dec = await carregarDecisoesDuplicidade();
-          return json(res, 200, await aplicarVinculosHistorico(decisoesDup.aplicarDecisoes(marcarDuplicatas(aplicarEscopo(dados)), dec.lista)));
+          return json(res, 200, await aplicarVinculosHistorico(decisoesDup.aplicarDecisoes(base, dec.lista)));
         } catch (e) {
           return json(res, 500, { error: "Erro ao buscar histórico: " + e.message });
         }
       }
       if (Date.now() - new Date(HIST_CACHE.atualizadoEm || 0).getTime() > 30 * 60 * 1000) atualizarHistorico();
+      const dadosPadrao = HIST_CACHE.data;
+      const base = await cardsComDuplicatas(HIST_CACHE.atualizadoEm ? `c${HIST_CACHE.atualizadoEm}` : null, dadosPadrao);
       const dec = await carregarDecisoesDuplicidade();
-      return json(res, 200, await aplicarVinculosHistorico(decisoesDup.aplicarDecisoes(marcarDuplicatas(aplicarEscopo(HIST_CACHE.data)), dec.lista)));
+      return json(res, 200, await aplicarVinculosHistorico(decisoesDup.aplicarDecisoes(base, dec.lista)));
     }
 
     // ── DECISÕES SOBRE POSSÍVEIS DUPLICIDADES (qualquer usuário logado; vale para todos) ──
@@ -1823,22 +1846,7 @@ const servidor = http.createServer(async (req, res) => {
       const user = await getSession(req);
       if (!user) return json(res, 401, { error: "Não autenticado" });
       const userId = escopoSomenteMeus(user, parsed.query) ? user.id : undefined;
-      const cabecalhos = await buscarCabecalhosSolicitacoes(sbGet, { userId });
-      const ids = (cabecalhos || []).map((c) => c.id);
-      let itens = [];
-      if (ids.length) itens = await sbGetAllIn(sbGet, "solicitacoescompras_itens", "solicitacao_id", ids);
-      let anexos = [];
-      if (ids.length) anexos = await sbGetAllIn(sbGet, "solicitacoescompras_anexos", "solicitacao_id", ids, "select=id,solicitacao_id,item_id,nome,tipo,tamanho,transcricao");
-      const anexosPorItem = {};
-      const anexosDaSolicitacao = {};
-      (anexos || []).forEach((a) => {
-        if (a.item_id) (anexosPorItem[a.item_id] = anexosPorItem[a.item_id] || []).push(a);
-        else (anexosDaSolicitacao[a.solicitacao_id] = anexosDaSolicitacao[a.solicitacao_id] || []).push(a);
-      });
-      (itens || []).forEach((it) => { it.anexos = anexosPorItem[it.id] || []; });
-      const porSolic = {};
-      (itens || []).forEach((it) => (porSolic[it.solicitacao_id] = porSolic[it.solicitacao_id] || []).push(it));
-      const out = (cabecalhos || []).map((c) => ({ ...c, itens: porSolic[c.id] || [], anexos: anexosDaSolicitacao[c.id] || [] }));
+      const out = await CACHE_SOLICITACOES.obter(chaveCacheSolicitacoes(userId), () => montarSolicitacoes(sbGet, { userId }));
       return json(res, 200, out);
     }
 

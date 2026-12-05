@@ -72,3 +72,15 @@ lista **no mesmo commit**. Rota nova importante: acrescente nos dois.
   como falho e mantém a versão anterior no ar.
 - `npm start` também roda `prestart` (`scripts/check-rotas.js`) antes. Vale para os dois
   start commands possíveis no painel (`npm start` ou `node index.js`).
+
+## Desempenho (tela inicial) — não desfazer sem motivo
+- `json()` usa `lib/resposta.js`: gzip assíncrono (corpo ≥ 1 KB e `Accept-Encoding: gzip`),
+  `Server-Timing: app;dur=…` (exposto no CORS) e log `[lenta]` (> 1,5 s; só método + caminho).
+- `getSession` usa `lib/cacheSessao.js` (30 s, respeita `expira_em`, devolve cópia); limpo no
+  `POST /login` e em `PUT/DELETE /admin/usuarios/…`.
+- `GET /solicitacoes`: cache de 20 s por escopo (`chaveCacheSolicitacoes`), limpo em qualquer
+  POST/PUT/DELETE de `/solicitacoes…`, `/anexos…` e `/gsb/vinculo-solicitacao`. Itens ‖ anexos em paralelo.
+- `sbGetAll`: 1ª página sozinha; se vier cheia, lotes de 4 páginas em paralelo (ordem preservada).
+- Histórico: período padrão (`periodoEhPadrao`, ±1 dia) sai do `HIST_CACHE`; períodos customizados
+  ficam 5 min em cache (6 entradas); `marcarDuplicatas(aplicarEscopo(…))` memoizado por versão + escopo.
+  Decisões de duplicidade e vínculos do app continuam aplicados a cada resposta.

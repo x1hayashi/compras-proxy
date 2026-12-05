@@ -38,7 +38,8 @@ test("sbGetAll junta todas as páginas além de 1000 linhas", async () => {
   const r = await sbGetAll(get, "solicitacoescompras_itens", "select=*");
   assert.strictEqual(r.length, 1093);
   assert.deepStrictEqual(r.map((x) => x.id), itens.map((x) => x.id));
-  assert.strictEqual(chamadas.length, 2);
+  // 1ª página sozinha; como veio cheia, um lote de 4 páginas em paralelo (offsets consecutivos)
+  assert.strictEqual(chamadas.length, 5);
   assert.match(chamadas[0].query, /^select=\*&order=id\.asc&limit=1000&offset=0$/);
   assert.match(chamadas[1].query, /offset=1000$/);
 });
@@ -47,7 +48,7 @@ test("sbGetAll respeita order= já presente e para quando a página vem cheia ex
   const { get, chamadas } = fakeGet(itens.slice(0, 1000));
   const r = await sbGetAll(get, "t", "order=criado_em.desc");
   assert.strictEqual(r.length, 1000);
-  assert.strictEqual(chamadas.length, 2); // 2ª página vem vazia e encerra
+  assert.strictEqual(chamadas.length, 5); // 1ª cheia → lote de 4; a 2ª página vem vazia e encerra
   assert.ok(!/order=id/.test(chamadas[0].query));
 });
 
