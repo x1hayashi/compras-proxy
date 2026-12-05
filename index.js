@@ -10,6 +10,7 @@ const { normalizarObs, obsDaCotacao, obsDoPedido } = require("./lib/obs");
 const { destinosDoPedido } = require("./lib/destinos");
 const { completarCadeia, cruzaSemente } = require("./lib/historicoCadeia");
 const { marcarDuplicatas } = require("./lib/duplicatas");
+const decisoesDup = require("./lib/decisoesDuplicidade");
 const estoque = require("./lib/estoque");
 const { idsCobrancaCartao, pagamentoCartaoAberto, grupoPedidoEntregue } = require("./lib/cobrancaCartao");
 
@@ -1116,6 +1117,33 @@ function msgCurtaErroDw(e) {
   return m.replace(/https?:\/\/\S+/g, "").slice(0, 120);
 }
 
+// ── DECISÕES DE DUPLICIDADE (tabela duplicidade_decisoes no banco do app) ──
+// Lidas a cada resposta do histórico (cache curto, invalidado no PUT/DELETE). NÃO entram no HIST_CACHE.
+// Se a tabela ainda não existe: lista vazia (o histórico segue normal) e PUT/DELETE respondem 503.
+const DECISOES_DUP_TTL_MS = 60 * 1000;
+let DECISOES_DUP_CACHE = { lista: [], tabelaAusente: false, em: 0 };
+async function carregarDecisoesDuplicidade() {
+  if (Date.now() - DECISOES_DUP_CACHE.em < DECISOES_DUP_TTL_MS) return DECISOES_DUP_CACHE;
+  try {
+    const rows = await sbGet(decisoesDup.TABELA,
+      "select=id_a,id_b,decisao,decidido_por_id,decidido_por_nome,decidido_em&order=decidido_em.desc&limit=5000");
+    DECISOES_DUP_CACHE = { lista: (rows || []).map(decisoesDup.linhaParaDecisao).filter(Boolean), tabelaAusente: false, em: Date.now() };
+  } catch (e) {
+    if (decisoesDup.tabelaAusente(e)) {
+      DECISOES_DUP_CACHE = { lista: [], tabelaAusente: true, em: Date.now() };
+    } else {
+      console.error("Falha ao ler decisões de duplicidade (seguindo sem elas)");
+      return { lista: [], tabelaAusente: false, erro: true, em: 0 };
+    }
+  }
+  return DECISOES_DUP_CACHE;
+}
+function invalidarDecisoesDuplicidade() { DECISOES_DUP_CACHE = { lista: [], tabelaAusente: false, em: 0 }; }
+const ERRO_TABELA_DECISOES = { error: "A tabela de decisões ainda não foi criada.", codigo: "TABELA_AUSENTE" };
+function filtroParDecisao(par) {
+  return `id_a=eq.${encodeURIComponent(par.idA)}&id_b=eq.${encodeURIComponent(par.idB)}`;
+}
+
 function readBody(req) {
   return new Promise((resolve) => {
     let b = "";
@@ -1279,13 +1307,79 @@ const servidor = http.createServer(async (req, res) => {
         const dFim = fim ? formatarDataGSB(new Date(fim + "T00:00:00")) : formatarDataGSB(new Date());
         try {
           const dados = await buscarHistorico(dInicio, dFim);
-          return json(res, 200, marcarDuplicatas(aplicarEscopo(dados)));
+          const dec = await carregarDecisoesDuplicidade();
+          return json(res, 200, decisoesDup.aplicarDecisoes(marcarDuplicatas(aplicarEscopo(dados)), dec.lista));
         } catch (e) {
           return json(res, 500, { error: "Erro ao buscar histórico: " + e.message });
         }
       }
       if (Date.now() - new Date(HIST_CACHE.atualizadoEm || 0).getTime() > 30 * 60 * 1000) atualizarHistorico();
-      return json(res, 200, marcarDuplicatas(aplicarEscopo(HIST_CACHE.data)));
+      const dec = await carregarDecisoesDuplicidade();
+      return json(res, 200, decisoesDup.aplicarDecisoes(marcarDuplicatas(aplicarEscopo(HIST_CACHE.data)), dec.lista));
+    }
+
+    // ── DECISÕES SOBRE POSSÍVEIS DUPLICIDADES (qualquer usuário logado; vale para todos) ──
+    if (req.method === "GET" && p === "/gsb/duplicidade-decisoes") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      const dec = await carregarDecisoesDuplicidade();
+      if (dec.erro) return json(res, 502, { error: "Não foi possível ler as decisões agora." });
+      return json(res, 200, { decisoes: dec.lista, tabelaDisponivel: !dec.tabelaAusente });
+    }
+
+    if (req.method === "PUT" && p === "/gsb/duplicidade-decisoes") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      const v = decisoesDup.validarDecisao(await readBody(req));
+      if (!v.ok) return json(res, 400, { error: v.erro });
+      const registro = {
+        decisao: v.decisao,
+        decidido_por_id: user.id == null ? null : String(user.id),
+        decidido_por_nome: user.nome || null,
+        decidido_em: new Date().toISOString(),
+        atualizado_em: new Date().toISOString(),
+      };
+      try {
+        const existe = await sbGet(decisoesDup.TABELA, `${filtroParDecisao(v)}&select=id`);
+        if (existe && existe[0]) {
+          await sbPatch(decisoesDup.TABELA, registro, filtroParDecisao(v));
+        } else {
+          try {
+            await sbInsert(decisoesDup.TABELA, { id_a: v.idA, id_b: v.idB, ...registro });
+          } catch (e) {
+            // outro usuário gravou o mesmo par no meio do caminho → atualiza
+            if (!/23505|409|duplicate key/i.test(String(e && e.message))) throw e;
+            await sbPatch(decisoesDup.TABELA, registro, filtroParDecisao(v));
+          }
+        }
+      } catch (e) {
+        if (decisoesDup.tabelaAusente(e)) return json(res, 503, ERRO_TABELA_DECISOES);
+        console.error("Falha ao gravar decisão de duplicidade");
+        return json(res, 502, { error: "Não foi possível gravar a decisão agora." });
+      }
+      invalidarDecisoesDuplicidade();
+      return json(res, 200, {
+        ok: true,
+        decisao: { idA: v.idA, idB: v.idB, decisao: v.decisao, decididoPorId: registro.decidido_por_id,
+          decididoPorNome: registro.decidido_por_nome, decididoEm: registro.decidido_em },
+      });
+    }
+
+    if (req.method === "DELETE" && p === "/gsb/duplicidade-decisoes") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      const body = await readBody(req);
+      const par = decisoesDup.chavePar(parsed.query.idA ?? body.idA, parsed.query.idB ?? body.idB);
+      if (!par) return json(res, 400, { error: "Par inválido: informe idA e idB diferentes." });
+      try {
+        await sbDelete(decisoesDup.TABELA, filtroParDecisao(par));
+      } catch (e) {
+        if (decisoesDup.tabelaAusente(e)) return json(res, 503, ERRO_TABELA_DECISOES);
+        console.error("Falha ao desfazer decisão de duplicidade");
+        return json(res, 502, { error: "Não foi possível desfazer a decisão agora." });
+      }
+      invalidarDecisoesDuplicidade();
+      return json(res, 200, { ok: true, idA: par.idA, idB: par.idB });
     }
 
     // ── PAGAMENTOS EM ABERTO (semana atual) — só quem tem acesso financeiro ──

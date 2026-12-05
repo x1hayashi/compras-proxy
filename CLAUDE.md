@@ -32,6 +32,9 @@ A fonte da verdade é `lib/rotasEssenciais.js` (a checagem usa exatamente essa l
 - `GET /gsb/destinos-busca`
 - `POST /gsb/atualizar-cache`
 - `GET /gsb/historico-solicitacoes`
+- `GET /gsb/duplicidade-decisoes`
+- `PUT /gsb/duplicidade-decisoes`
+- `DELETE /gsb/duplicidade-decisoes`
 - `GET /admin/debug-pagamentos`
 - `GET /gsb/estoque/saldos`
 - `GET /gsb/estoque/extrato`

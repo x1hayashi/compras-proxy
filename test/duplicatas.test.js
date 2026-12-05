@@ -207,8 +207,38 @@ test("index.js: /gsb/historico-solicitacoes aplica marcarDuplicatas depois de ap
   assert.ok(ini >= 0, "endpoint não encontrado");
   const fim = fonte.indexOf("if (req.method", ini + 10);
   const bloco = fonte.slice(ini, fim > ini ? fim : undefined);
-  temNoIndex(bloco, /return json\(res, 200, marcarDuplicatas\(aplicarEscopo\(dados\)\)\);/);
-  temNoIndex(bloco, /return json\(res, 200, marcarDuplicatas\(aplicarEscopo\(HIST_CACHE\.data\)\)\);/);
+  // decisões aplicadas DEPOIS de marcarDuplicatas, a cada resposta (fora do HIST_CACHE)
+  temNoIndex(bloco, /return json\(res, 200, decisoesDup\.aplicarDecisoes\(marcarDuplicatas\(aplicarEscopo\(dados\)\), dec\.lista\)\);/);
+  temNoIndex(bloco, /return json\(res, 200, decisoesDup\.aplicarDecisoes\(marcarDuplicatas\(aplicarEscopo\(HIST_CACHE\.data\)\), dec\.lista\)\);/);
   naoTemNoIndex(bloco, /json\(res, 200, aplicarEscopo\(/);
   naoTemNoIndex(bloco, /aplicarEscopo\(marcarDuplicatas\(/);
+});
+
+// ── pares: todos os pares do card, do mais forte ao mais fraco ──
+test("pares: um par só → lista com 1, igual ao principal", () => {
+  const itens = [["P1", 10], ["P2", 10]];
+  const out = marcarDuplicatas([solic(1, "2026-11-01", itens), solic(2, "2026-11-02", itens)]);
+  const al = alertaDe(out, "1");
+  assert.strictEqual(al.pares.length, 1);
+  assert.strictEqual(al.pares[0].idPar, al.idPar);
+  assert.strictEqual(al.pares[0].rotuloPar, al.rotuloPar);
+  assert.deepStrictEqual(al.pares[0].motivos, al.motivos);
+  assert.strictEqual(al.pares[0].grupoPar, "aberto");
+});
+
+test("pares: vários pares em ordem (Jaccard, depois menos dias); o primeiro é o da mensagem", () => {
+  const base = [["P1", 10], ["P2", 10], ["P3", 10]];
+  const alvo = solic(10, "2026-11-10", base);
+  const longe = solic(11, "2026-11-01", base); // 9 dias
+  const perto = solic(12, "2026-11-12", base); // 2 dias
+  const parcial = solic(13, "2026-11-10", [...base, ["P4", 1]]); // Jaccard 0,75
+  const out = marcarDuplicatas([alvo, longe, perto, parcial]);
+  const al = alertaDe(out, "10");
+  assert.deepStrictEqual(al.pares.map((p) => p.idPar), ["12", "11", "13"]);
+  assert.strictEqual(al.pares[0].idPar, al.idPar);
+  assert.ok(al.mensagem.startsWith(`Possível duplicidade com ${al.pares[0].rotuloPar} (e mais 2)`));
+  assert.ok(!al.pares[1].mensagem.includes("e mais"));
+  // cards sem alerta continuam com null
+  const sozinho = marcarDuplicatas([solic(99, "2026-11-10", [["X", 1]])]);
+  assert.strictEqual(sozinho[0].alertaDuplicata, null);
 });

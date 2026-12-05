@@ -35,11 +35,12 @@ test("index.js chama a trava antes do listen", () => {
 
 test("lista inclui as rotas que sumiram no 9a62ce8 e o histórico", () => {
   const n = nomes(ROTAS_ESSENCIAIS);
-  for (const r of ["GET /gsb/estoque/saldos", "GET /gsb/estoque/extrato", "GET /gsb/historico-solicitacoes"]) {
+  for (const r of ["GET /gsb/estoque/saldos", "GET /gsb/estoque/extrato", "GET /gsb/historico-solicitacoes",
+    "GET /gsb/duplicidade-decisoes", "PUT /gsb/duplicidade-decisoes", "DELETE /gsb/duplicidade-decisoes"]) {
     assert.ok(n.includes(r), r);
   }
   assert.strictEqual(new Set(n).size, n.length, "sem duplicadas");
-  assert.strictEqual(ROTAS_ESSENCIAIS.length, 30);
+  assert.strictEqual(ROTAS_ESSENCIAIS.length, 33);
 });
 
 test("fonte sintético completo passa", () => {
