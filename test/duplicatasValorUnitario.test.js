@@ -6,19 +6,21 @@ const dup = require("../lib/duplicatas");
 const { marcarDuplicatas, TOLERANCIA_VALOR_UNITARIO_REL, precoDoItem, formatarReais } = dup;
 const { aplicarDecisoes } = require("../lib/decisoesDuplicidade");
 
+// Fornecedor padrão dos cards de teste: o mesmo fornecedor agora é OBRIGATÓRIO para sinalizar.
+const FORN = "FORNECEDOR PADRÃO LTDA";
 // itens: [{ produto, idProduto, quantidade, valorUnitario, cotacaoValorUnitario }]
 function solic(num, data, itens, extra = {}) {
   return {
     idSolicitacaoCompra: String(num), numeroSolicitacao: num, grupo: "aberto",
     filialSigla: "BA", setorNome: "SETOR X", dataSolicitacao: data, dataCotacao: null, dataPedido: null,
-    itens, ...extra,
+    itens, fornecedorPedido: FORN, ...extra,
   };
 }
 function pedido(num, data, itens, extra = {}) {
   return {
     idSolicitacaoCompra: `pedido-${num}`, numeroSolicitacao: null, numeroPedido: num, idPedidoCompra: num,
     grupo: "pedido_aprovado_concluido", filialSigla: "BA", setorNome: "SETOR Y",
-    dataSolicitacao: null, dataPedido: data, itens, ...extra,
+    dataSolicitacao: null, dataPedido: data, itens, fornecedorPedido: FORN, ...extra,
   };
 }
 const item = (produto, idProduto, quantidade, valorUnitario, extra = {}) => ({ produto, idProduto, quantidade, valorUnitario, ...extra });
@@ -50,8 +52,8 @@ test("mesmo idProduto, preço igual, 15 dias, mesma filial → sinaliza com o mo
   const al = alertaDe(out, "1");
   assert.ok(al, "deveria sinalizar");
   assert.strictEqual(al.idPar, "pedido-900");
-  assert.deepStrictEqual(al.motivos, ["mesmo produto com valor unitário parecido: R$ 10,00 vs R$ 10,00", "15 dias de diferença"]);
-  assert.strictEqual(al.mensagem, "Possível duplicidade com Pedido nº 900: mesmo produto com valor unitário parecido: R$ 10,00 vs R$ 10,00, 15 dias de diferença");
+  assert.deepStrictEqual(al.motivos, ["mesmo fornecedor", "mesmo produto com valor unitário parecido: R$ 10,00 vs R$ 10,00", "15 dias de diferença"]);
+  assert.strictEqual(al.mensagem, "Possível duplicidade com Pedido nº 900: mesmo fornecedor, mesmo produto com valor unitário parecido: R$ 10,00 vs R$ 10,00, 15 dias de diferença");
   assert.strictEqual(alertaDe(out, "pedido-900").idPar, "1");
 });
 
@@ -110,7 +112,7 @@ test("Jaccard baixo, mas um idProduto com preço parecido → agora sinaliza", (
   const out = marcarDuplicatas([a, b]);
   const al = alertaDe(out, "1");
   assert.ok(al);
-  assert.deepStrictEqual(al.motivos, ["mesmo produto com valor unitário parecido: R$ 50,00 vs R$ 51,00", "2 dias de diferença"]);
+  assert.deepStrictEqual(al.motivos, ["mesmo fornecedor", "mesmo produto com valor unitário parecido: R$ 50,00 vs R$ 51,00", "2 dias de diferença"]);
 });
 
 test("vários preços do mesmo idProduto: qualquer par na tolerância dispara; motivo usa o par mais próximo", () => {
@@ -127,7 +129,7 @@ test("caminho antigo já sinalizava e o preço também bate → acrescenta o mot
   const itensB = [item("P1", 1, 10, 10.2), item("P2", 2, 10, 99)];
   const out = marcarDuplicatas([solic(1, "2026-11-01", itensA), solic(2, "2026-11-01", itensB)]);
   assert.deepStrictEqual(alertaDe(out, "1").motivos, [
-    "mesmos 2 itens", "mesmas quantidades", "mesmo setor",
+    "mesmos 2 itens", "mesmas quantidades", "mesmo setor", "mesmo fornecedor",
     "mesmo produto com valor unitário parecido: R$ 10,00 vs R$ 10,20", "mesmo dia",
   ]);
   // sem preço parecido, os motivos antigos ficam exatamente como antes
@@ -135,7 +137,7 @@ test("caminho antigo já sinalizava e o preço também bate → acrescenta o mot
     solic(1, "2026-11-01", [item("P1", 1, 10, 10), item("P2", 2, 10, 20)]),
     solic(2, "2026-11-01", [item("P1", 1, 10, 50), item("P2", 2, 10, 99)]),
   ]);
-  assert.deepStrictEqual(alertaDe(semValor, "1").motivos, ["mesmos 2 itens", "mesmas quantidades", "mesmo setor", "mesmo dia"]);
+  assert.deepStrictEqual(alertaDe(semValor, "1").motivos, ["mesmos 2 itens", "mesmas quantidades", "mesmo setor", "mesmo fornecedor", "mesmo dia"]);
 });
 
 test("16 dias / mesma cadeia / filial diferente / sem data → continua sem sinalizar", () => {

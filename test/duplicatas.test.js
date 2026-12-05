@@ -4,6 +4,8 @@ const assert = require("node:assert");
 const { marcarDuplicatas, montarMensagem, normalizarTexto, rotuloDoCard } = require("../lib/duplicatas");
 
 const SETOR_BA = "DEP. COMPRA - BA";
+// Fornecedor padrão dos cards de teste: o mesmo fornecedor agora é OBRIGATÓRIO para sinalizar.
+const FORN = "FORNECEDOR PADRÃO LTDA";
 
 // Card de solicitação simplificado. itens: [[produto, qtd], ...]
 function solic(num, data, itens, extra = {}) {
@@ -17,6 +19,7 @@ function solic(num, data, itens, extra = {}) {
     dataCotacao: null,
     dataPedido: null,
     itens: itens.map(([produto, quantidade, more]) => ({ produto, quantidade, ...(more || {}) })),
+    fornecedorPedido: FORN,
     ...extra,
   };
 }
@@ -32,6 +35,7 @@ function pedido(numPed, data, itens, extra = {}) {
     dataSolicitacao: null,
     dataPedido: data,
     itens: itens.map(([produto, quantidade, more]) => ({ produto, quantidade, ...(more || {}) })),
+    fornecedorPedido: FORN,
     ...extra,
   };
 }
@@ -47,8 +51,8 @@ test("49196 × 49233: mesmos 6 itens, uma qty 30 vs 50, mesmo setor, 3 dias → 
   assert.ok(al, "49196 deveria ter alerta");
   assert.strictEqual(al.idPar, "49233");
   assert.strictEqual(al.rotuloPar, "Solicitação Nº 49233");
-  assert.deepStrictEqual(al.motivos, ["mesmos 6 itens", "quantidades parecidas", "mesmo setor", "3 dias de diferença"]);
-  assert.strictEqual(al.mensagem, "Possível duplicidade com Solicitação Nº 49233: mesmos 6 itens, quantidades parecidas, mesmo setor, 3 dias de diferença");
+  assert.deepStrictEqual(al.motivos, ["mesmos 6 itens", "quantidades parecidas", "mesmo setor", "mesmo fornecedor", "3 dias de diferença"]);
+  assert.strictEqual(al.mensagem, "Possível duplicidade com Solicitação Nº 49233: mesmos 6 itens, quantidades parecidas, mesmo setor, mesmo fornecedor, 3 dias de diferença");
   assert.strictEqual(alertaDe(out, "49233").rotuloPar, "Solicitação Nº 49196");
 });
 
@@ -59,7 +63,7 @@ test("49291 × 49391: mesmos 3 lubrificantes, 100/200/300 vs 100/200/100 (2 de 3
   const out = marcarDuplicatas([a, b]);
   const al = alertaDe(out, "49391");
   assert.ok(al);
-  assert.strictEqual(al.mensagem, "Possível duplicidade com Solicitação Nº 49291: mesmos 3 itens, quantidades parecidas, mesmo setor, 13 dias de diferença");
+  assert.strictEqual(al.mensagem, "Possível duplicidade com Solicitação Nº 49291: mesmos 3 itens, quantidades parecidas, mesmo setor, mesmo fornecedor, 13 dias de diferença");
 });
 
 test("2 produtos em comum numa lista de 8 vs 2 → não sinaliza (Jaccard baixo)", () => {
@@ -138,25 +142,29 @@ test("1 produto igual, mesmo dia: 8 vs 4 não passa quantidade; 8 vs 8 com obs p
   const b8 = solic(702, "2026-11-20", [["Pneu  195/65R15", 8]], { obs: "Pneus 195/65R15 Fiat Strada 21401." });
   const al = alertaDe(marcarDuplicatas([a, b8]), "700");
   assert.ok(al);
-  assert.deepStrictEqual(al.motivos, ["mesmo item", "mesmas quantidades", "mesmo setor", "observação parecida", "mesmo dia"]);
-  // só mesmo setor, sem obs → não basta com 1 produto
-  const semObs = solic(703, "2026-11-20", [["PNEU 195/65R15", 8]]);
-  assert.ok(marcarDuplicatas([{ ...a, obs: null }, semObs]).every((c) => c.alertaDuplicata == null));
+  assert.deepStrictEqual(al.motivos, ["mesmo item", "mesmas quantidades", "mesmo setor", "mesmo fornecedor", "observação parecida", "mesmo dia"]);
+  // só mesmo setor, sem obs e sem fornecedor → não sinaliza (falta fornecedor)
+  const semObs = solic(703, "2026-11-20", [["PNEU 195/65R15", 8]], { fornecedorPedido: null });
+  assert.ok(marcarDuplicatas([{ ...a, obs: null, fornecedorPedido: null }, semObs]).every((c) => c.alertaDuplicata == null));
 });
 
 test("1 produto: mesmo destino ou mesmo fornecedor bastam como sinal de apoio", () => {
   const a = pedido(800, "2026-11-01", [["FILTRO X", 2, { destino: "🚜 TRATOR 12" }]], { fornecedorPedido: "LOJA A" });
-  const b = pedido(801, "2026-11-03", [["FILTRO X", 2]], { destinosPedido: "🚜 Trator 12, 📦 SEDE", fornecedorPedido: "LOJA B" });
+  const b = pedido(801, "2026-11-03", [["FILTRO X", 2]], { destinosPedido: "🚜 Trator 12, 📦 SEDE", fornecedorPedido: "LOJA A" });
   assert.ok(alertaDe(marcarDuplicatas([a, b]), "pedido-800").motivos.includes("mesmo destino"));
+  // mesmo destino, mas fornecedor diferente → não sinaliza
+  const bOutro = { ...b, fornecedorPedido: "LOJA B" };
+  assert.ok(marcarDuplicatas([a, bOutro]).every((x) => x.alertaDuplicata == null));
   const c = pedido(802, "2026-11-01", [["FILTRO X", 2]], { fornecedorPedido: "Loja A" });
-  const d = pedido(803, "2026-11-01", [["FILTRO X", 2]], { fornecedorCotacao: "LOJA A" });
+  const d = pedido(803, "2026-11-01", [["FILTRO X", 2]], { fornecedorPedido: null, fornecedorCotacao: "LOJA A" });
   assert.ok(alertaDe(marcarDuplicatas([c, d]), "pedido-802").motivos.includes("mesmo fornecedor"));
 });
 
 test("filiais diferentes → não sinaliza; sem setor e sem outros sinais → não sinaliza", () => {
   const itens = [["P1", 10], ["P2", 10]];
   assert.ok(marcarDuplicatas([solic(1, "2026-11-01", itens), solic(2, "2026-11-01", itens, { filialSigla: "GO" })]).every((c) => c.alertaDuplicata == null));
-  assert.ok(marcarDuplicatas([solic(1, "2026-11-01", itens, { setorNome: "A" }), solic(2, "2026-11-01", itens, { setorNome: "B" })]).every((c) => c.alertaDuplicata == null));
+  const semForn = { fornecedorPedido: null };
+  assert.ok(marcarDuplicatas([solic(1, "2026-11-01", itens, { setorNome: "A", ...semForn }), solic(2, "2026-11-01", itens, { setorNome: "B", ...semForn })]).every((c) => c.alertaDuplicata == null));
 });
 
 test("itens do mesmo produto no mesmo card somam a quantidade", () => {
@@ -174,7 +182,7 @@ test("vários pares: fica o mais forte (Jaccard, depois menos dias) e acrescenta
   const out = marcarDuplicatas([alvo, longe, perto, parcial]);
   const al = alertaDe(out, "10");
   assert.strictEqual(al.idPar, "12");
-  assert.strictEqual(al.mensagem, "Possível duplicidade com Solicitação Nº 12 (e mais 2): mesmos 3 itens, mesmas quantidades, mesmo setor, 2 dias de diferença");
+  assert.strictEqual(al.mensagem, "Possível duplicidade com Solicitação Nº 12 (e mais 2): mesmos 3 itens, mesmas quantidades, mesmo setor, mesmo fornecedor, 2 dias de diferença");
 });
 
 test("rótulo segue o título do card; cotação usa 'Cotação nº'", () => {

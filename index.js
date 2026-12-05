@@ -562,9 +562,13 @@ async function buscarHistorico(dataInicio, dataFim) {
       itemCotacaoPreco.set(key, { valorUnitario: cp.valorUnitario, valorTotal: cp.valorProduto, idFicha: cf.idFicha });
     }
   });
-  function fornecedorDoPedido(p) {
+  // idFicha do fornecedor do pedido (via unidade de faturamento) ou null
+  function idFichaDoPedido(p) {
     if (!p.idUnidadeFaturamento) return null;
-    const idFicha = unidadeFaturamentoParaFicha.get(String(p.idUnidadeFaturamento));
+    return unidadeFaturamentoParaFicha.get(String(p.idUnidadeFaturamento)) || null;
+  }
+  function fornecedorDoPedido(p) {
+    const idFicha = idFichaDoPedido(p);
     return idFicha ? fichaNomeMap.get(String(idFicha)) || null : null;
   }
 
@@ -616,6 +620,7 @@ async function buscarHistorico(dataInicio, dataFim) {
       comprador: funcMap.get(String(p.idFuncionarioComprador)) || null,
       responsavel: funcMap.get(String(p.idFuncionarioResponsavel)) || null,
       fornecedor: fornecedorDoPedido(p),
+      idFicha: idFichaDoPedido(p),
       pagamentoPago: statusPg.pago,
       pagamentoValorAberto: statusPg.valorAberto,
       destinos: destinosTextoDoPedido(p.idPedidoCompra),
@@ -775,6 +780,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         compradorPedido: pedInfo ? pedInfo.comprador : null,
         responsavelPedido: pedInfo ? pedInfo.responsavel : null,
         fornecedorPedido: pedInfo ? pedInfo.fornecedor : null,
+        idFichaPedido: pedInfo ? pedInfo.idFicha : null,
         pagamentoPago: pedInfo ? pedInfo.pagamentoPago : null,
         pagamentoValorAberto: pedInfo ? pedInfo.pagamentoValorAberto : null,
         destinosPedido: pedInfo ? pedInfo.destinos : null,
@@ -865,6 +871,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         compradorPedido: funcMap.get(String(p.idFuncionarioComprador)) || null,
         responsavelPedido: funcMap.get(String(p.idFuncionarioResponsavel)) || null,
         fornecedorPedido: fornecedorDoPedido(p),
+        idFichaPedido: idFichaDoPedido(p),
         pagamentoPago: statusPg.pago,
         pagamentoValorAberto: statusPg.valorAberto,
         destinosPedido: destinosTextoDoPedido(p.idPedidoCompra),
