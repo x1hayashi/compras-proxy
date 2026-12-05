@@ -3,7 +3,7 @@ const https  = require("https");
 const url    = require("url");
 const crypto = require("crypto");
 const zlib   = require("zlib");
-const { sbGetAllIn } = require("./lib/sbGetAll");
+const { sbGetAll, sbGetAllIn } = require("./lib/sbGetAll");
 const { buscarCabecalhosSolicitacoes } = require("./lib/solicitacoes");
 const { criarResolvedorSetor, incluirSetorNome } = require("./lib/setores");
 const { normalizarObs, obsDaCotacao, obsDoPedido } = require("./lib/obs");
@@ -11,6 +11,7 @@ const { destinosDoPedido } = require("./lib/destinos");
 const { completarCadeia, cruzaSemente } = require("./lib/historicoCadeia");
 const { marcarDuplicatas } = require("./lib/duplicatas");
 const decisoesDup = require("./lib/decisoesDuplicidade");
+const vinculoGsb = require("./lib/vinculoGsb");
 const estoque = require("./lib/estoque");
 const { idsCobrancaCartao, pagamentoCartaoAberto, grupoPedidoEntregue } = require("./lib/cobrancaCartao");
 
@@ -1153,6 +1154,62 @@ function filtroParDecisao(par) {
   return `id_a=eq.${encodeURIComponent(par.idA)}&id_b=eq.${encodeURIComponent(par.idB)}`;
 }
 
+// ── VÍNCULO PEDIDO DO APP ↔ SOLICITAÇÃO DO GSB ──
+// Vínculo = colunas numero_solicitacao_gsb / id_solicitacao_compra_gsb de solicitacoescompras.
+// "Não é" (descarte) = tabela vinculo_gsb_descartes (SQL entregue à parte). Sem a tabela: lista vazia,
+// descarteDisponivel:false e PUT/DELETE de descarte respondem 503. Caches curtos, invalidados ao gravar.
+const VINCULOS_TTL_MS = 60 * 1000;
+let VINCULOS_APP_CACHE = { linhas: [], em: 0 };
+async function carregarVinculosApp() {
+  if (Date.now() - VINCULOS_APP_CACHE.em < VINCULOS_TTL_MS) return VINCULOS_APP_CACHE;
+  const filtro = "or=(numero_solicitacao_gsb.not.is.null,id_solicitacao_compra_gsb.not.is.null)";
+  const rows = await sbGetAll(sbGet, "solicitacoescompras",
+    `select=id,status,solicitante_nome,filial_sigla,filial_nome,numero_solicitacao_gsb,id_solicitacao_compra_gsb&${filtro}`);
+  VINCULOS_APP_CACHE = { linhas: (rows || []).filter(vinculoGsb.temVinculo), em: Date.now() };
+  return VINCULOS_APP_CACHE;
+}
+// Para o Histórico: nunca derruba a resposta (falha → segue sem vinculoApp).
+async function aplicarVinculosHistorico(lista) {
+  try {
+    const v = await carregarVinculosApp();
+    return vinculoGsb.aplicarVinculosApp(lista, vinculoGsb.vinculosParaHistorico(v.linhas));
+  } catch (e) {
+    console.error("Falha ao ler vínculos do app (Histórico segue sem eles)");
+    return lista;
+  }
+}
+function invalidarVinculosApp() { VINCULOS_APP_CACHE = { linhas: [], em: 0 }; }
+
+let DESCARTES_VINCULO_CACHE = { lista: [], tabelaAusente: false, em: 0 };
+async function carregarDescartesVinculo() {
+  if (Date.now() - DESCARTES_VINCULO_CACHE.em < VINCULOS_TTL_MS) return DESCARTES_VINCULO_CACHE;
+  try {
+    const rows = await sbGetAll(sbGet, vinculoGsb.TABELA_DESCARTES, "select=id_app,id_solicitacao_compra_gsb");
+    DESCARTES_VINCULO_CACHE = { lista: rows || [], tabelaAusente: false, em: Date.now() };
+  } catch (e) {
+    if (decisoesDup.tabelaAusente(e)) {
+      DESCARTES_VINCULO_CACHE = { lista: [], tabelaAusente: true, em: Date.now() };
+    } else {
+      console.error("Falha ao ler descartes de vínculo (seguindo sem eles)");
+      return { lista: [], tabelaAusente: false, erro: true, em: 0 };
+    }
+  }
+  return DESCARTES_VINCULO_CACHE;
+}
+function invalidarDescartesVinculo() { DESCARTES_VINCULO_CACHE = { lista: [], tabelaAusente: false, em: 0 }; }
+const ERRO_TABELA_DESCARTES = {
+  error: "Descartar candidatas ainda não está disponível: a tabela de descartes não foi criada no banco.",
+  codigo: "TABELA_AUSENTE",
+};
+function filtroDescarte(idApp, idGsb) {
+  return `id_app=eq.${encodeURIComponent(idApp)}&id_solicitacao_compra_gsb=eq.${encodeURIComponent(idGsb)}`;
+}
+async function buscarPedidoApp(idApp) {
+  const rows = await sbGet("solicitacoescompras",
+    `id=eq.${encodeURIComponent(idApp)}&select=id,status,filial_sigla,filial_nome,numero_solicitacao_gsb,id_solicitacao_compra_gsb`);
+  return (rows && rows[0]) || null;
+}
+
 function readBody(req) {
   return new Promise((resolve) => {
     let b = "";
@@ -1317,14 +1374,14 @@ const servidor = http.createServer(async (req, res) => {
         try {
           const dados = await buscarHistorico(dInicio, dFim);
           const dec = await carregarDecisoesDuplicidade();
-          return json(res, 200, decisoesDup.aplicarDecisoes(marcarDuplicatas(aplicarEscopo(dados)), dec.lista));
+          return json(res, 200, await aplicarVinculosHistorico(decisoesDup.aplicarDecisoes(marcarDuplicatas(aplicarEscopo(dados)), dec.lista)));
         } catch (e) {
           return json(res, 500, { error: "Erro ao buscar histórico: " + e.message });
         }
       }
       if (Date.now() - new Date(HIST_CACHE.atualizadoEm || 0).getTime() > 30 * 60 * 1000) atualizarHistorico();
       const dec = await carregarDecisoesDuplicidade();
-      return json(res, 200, decisoesDup.aplicarDecisoes(marcarDuplicatas(aplicarEscopo(HIST_CACHE.data)), dec.lista));
+      return json(res, 200, await aplicarVinculosHistorico(decisoesDup.aplicarDecisoes(marcarDuplicatas(aplicarEscopo(HIST_CACHE.data)), dec.lista)));
     }
 
     // ── DECISÕES SOBRE POSSÍVEIS DUPLICIDADES (qualquer usuário logado; vale para todos) ──
@@ -1389,6 +1446,162 @@ const servidor = http.createServer(async (req, res) => {
       }
       invalidarDecisoesDuplicidade();
       return json(res, 200, { ok: true, idA: par.idA, idB: par.idB });
+    }
+
+    // ── VÍNCULO PEDIDO DO APP ↔ SOLICITAÇÃO DO GSB (só admin) ──
+    if (req.method === "GET" && p === "/gsb/vinculo-candidatas") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      if (!user.admin) return json(res, 403, { error: "Somente admin" });
+      const filialPedida = String(parsed.query.filial || "").toUpperCase();
+      const janela = { diasAntes: vinculoGsb.JANELA_DIAS_ANTES, diasDepois: vinculoGsb.JANELA_DIAS_DEPOIS };
+      const desc = await carregarDescartesVinculo();
+      const base = { descarteDisponivel: !desc.tabelaAusente, janela };
+      if (!HIST_CACHE.atualizadoEm) {
+        atualizarHistorico();   // não bloqueia: o front tenta de novo na próxima renderização
+        return json(res, 200, { candidatas: {}, carregando: true, ...base, atualizadoEm: null });
+      }
+      if (Date.now() - new Date(HIST_CACHE.atualizadoEm).getTime() > 30 * 60 * 1000) atualizarHistorico();
+      try {
+        const cabecalhos = (await buscarCabecalhosSolicitacoes(sbGet, {})) || [];
+        const ligados = vinculoGsb.ligadosDoApp(cabecalhos.filter(vinculoGsb.temVinculo));
+        const alvos = cabecalhos.filter((c) => c.status === "lançada" && !vinculoGsb.temVinculo(c)
+          && (!FILIAIS_PERMITIDAS.includes(filialPedida) || vinculoGsb.filialDoApp(c) === filialPedida));
+        const ids = alvos.map((c) => c.id);
+        const itens = ids.length
+          ? await sbGetAllIn(sbGet, "solicitacoescompras_itens", "solicitacao_id", ids, "select=solicitacao_id,descricao_produto,quantidade,unidade")
+          : [];
+        const itensPorSolic = {};
+        (itens || []).forEach((it) => (itensPorSolic[it.solicitacao_id] = itensPorSolic[it.solicitacao_id] || []).push(it));
+        const descartesPorApp = {};
+        desc.lista.forEach((d) => {
+          const k = String(d.id_app);
+          (descartesPorApp[k] = descartesPorApp[k] || new Set()).add(String(d.id_solicitacao_compra_gsb));
+        });
+        const gsb = vinculoGsb.agruparCardsGsb(HIST_CACHE.data);
+        const candidatas = {};
+        alvos.forEach((c) => {
+          const lista = vinculoGsb.candidatasParaApp({ ...c, itens: itensPorSolic[c.id] || [] }, gsb,
+            { ligadosIds: ligados, descartadosIds: descartesPorApp[String(c.id)] || new Set() });
+          if (lista.length) candidatas[String(c.id)] = lista;
+        });
+        return json(res, 200, { candidatas, ...base, atualizadoEm: HIST_CACHE.atualizadoEm });
+      } catch (e) {
+        console.error("Falha ao montar candidatas de vínculo GSB");
+        return json(res, 502, { error: "Não foi possível buscar as candidatas do GSB agora." });
+      }
+    }
+
+    if (req.method === "PUT" && p === "/gsb/vinculo-solicitacao") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      if (!user.admin) return json(res, 403, { error: "Somente admin" });
+      const body = await readBody(req);
+      const idApp = vinculoGsb.validarIdApp(body.idApp);
+      const idGsb = vinculoGsb.validarIdGsb(body.idSolicitacaoCompra);
+      if (!idApp || !idGsb) return json(res, 400, { error: "Informe o pedido do app (idApp) e a solicitação do GSB (idSolicitacaoCompra)." });
+      if (!HIST_CACHE.atualizadoEm) {
+        atualizarHistorico();
+        return json(res, 503, { error: "O Histórico do GSB ainda está carregando. Tente de novo em instantes.", codigo: "HISTORICO_CARREGANDO" });
+      }
+      try {
+        const pedido = await buscarPedidoApp(idApp);
+        if (!pedido) return json(res, 404, { error: "Pedido do app não encontrado." });
+        if (pedido.status !== "lançada") return json(res, 409, { error: "Só pedidos lançados podem ser vinculados ao GSB." });
+        if (vinculoGsb.temVinculo(pedido)) {
+          return json(res, 409, { error: `Esse pedido já está vinculado ao GSB nº ${pedido.numero_solicitacao_gsb || pedido.id_solicitacao_compra_gsb}. Desfaça o vínculo antes.` });
+        }
+        const g = vinculoGsb.agruparCardsGsb(HIST_CACHE.data).find((x) => x.idSolicitacaoCompra === idGsb);
+        if (!g) return json(res, 409, { error: "Não achei essa solicitação no Histórico do GSB (últimos 90 dias)." });
+        const filialApp = vinculoGsb.filialDoApp(pedido);
+        if (filialApp && g.filialSigla && filialApp !== g.filialSigla) {
+          return json(res, 409, { error: "A solicitação do GSB é de outra filial." });
+        }
+        invalidarVinculosApp();   // confere com dados frescos
+        const v = await carregarVinculosApp();
+        const ligado = vinculoGsb.pedidoLigadoAoGsb(v.linhas, g);
+        if (ligado) return json(res, 409, { error: `Essa solicitação do GSB já está vinculada ao pedido nº ${ligado.numeroApp} do app.` });
+        await sbPatch("solicitacoescompras",
+          { numero_solicitacao_gsb: String(g.numeroSolicitacao), id_solicitacao_compra_gsb: g.idSolicitacaoCompra },
+          `id=eq.${encodeURIComponent(idApp)}`);
+      } catch (e) {
+        console.error("Falha ao gravar vínculo com o GSB");
+        return json(res, 502, { error: "Não foi possível gravar o vínculo agora." });
+      }
+      invalidarVinculosApp();
+      try { await sbDelete(vinculoGsb.TABELA_DESCARTES, filtroDescarte(idApp, idGsb)); } catch (e) { /* tabela ausente ou falha: sem descarte a apagar */ }
+      invalidarDescartesVinculo();
+      const g = vinculoGsb.agruparCardsGsb(HIST_CACHE.data).find((x) => x.idSolicitacaoCompra === idGsb);
+      return json(res, 200, { ok: true, idApp, idSolicitacaoCompra: idGsb, numeroSolicitacao: g ? g.numeroSolicitacao : (body.numeroSolicitacao ?? null) });
+    }
+
+    if (req.method === "DELETE" && p === "/gsb/vinculo-solicitacao") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      if (!user.admin) return json(res, 403, { error: "Somente admin" });
+      const body = await readBody(req);
+      const idApp = vinculoGsb.validarIdApp(parsed.query.idApp ?? body.idApp);
+      if (!idApp) return json(res, 400, { error: "Informe o pedido do app (idApp)." });
+      try {
+        const pedido = await buscarPedidoApp(idApp);
+        if (!pedido) return json(res, 404, { error: "Pedido do app não encontrado." });
+        await sbPatch("solicitacoescompras", { numero_solicitacao_gsb: null, id_solicitacao_compra_gsb: null }, `id=eq.${encodeURIComponent(idApp)}`);
+      } catch (e) {
+        console.error("Falha ao desfazer vínculo com o GSB");
+        return json(res, 502, { error: "Não foi possível desfazer o vínculo agora." });
+      }
+      invalidarVinculosApp();
+      invalidarDescartesVinculo();
+      return json(res, 200, { ok: true });
+    }
+
+    if (req.method === "PUT" && p === "/gsb/vinculo-descarte") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      if (!user.admin) return json(res, 403, { error: "Somente admin" });
+      const body = await readBody(req);
+      const idApp = vinculoGsb.validarIdApp(body.idApp);
+      const idGsb = vinculoGsb.validarIdGsb(body.idSolicitacaoCompra);
+      if (!idApp || !idGsb) return json(res, 400, { error: "Informe o pedido do app (idApp) e a solicitação do GSB (idSolicitacaoCompra)." });
+      try {
+        const pedido = await buscarPedidoApp(idApp);
+        if (!pedido) return json(res, 404, { error: "Pedido do app não encontrado." });
+        try {
+          await sbInsert(vinculoGsb.TABELA_DESCARTES, {
+            id_app: idApp,
+            id_solicitacao_compra_gsb: idGsb,
+            descartado_por_id: user.id == null ? null : String(user.id),
+            descartado_por_nome: user.nome || null,
+          });
+        } catch (e) {
+          if (!/23505|409|duplicate key/i.test(String(e && e.message))) throw e;   // já descartado: ok
+        }
+      } catch (e) {
+        if (decisoesDup.tabelaAusente(e)) return json(res, 503, ERRO_TABELA_DESCARTES);
+        console.error("Falha ao gravar descarte de vínculo");
+        return json(res, 502, { error: "Não foi possível descartar a candidata agora." });
+      }
+      invalidarDescartesVinculo();
+      return json(res, 200, { ok: true, idApp, idSolicitacaoCompra: idGsb });
+    }
+
+    if (req.method === "DELETE" && p === "/gsb/vinculo-descarte") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      if (!user.admin) return json(res, 403, { error: "Somente admin" });
+      const body = await readBody(req);
+      const idApp = vinculoGsb.validarIdApp(parsed.query.idApp ?? body.idApp);
+      const idGsb = vinculoGsb.validarIdGsb(parsed.query.idSolicitacaoCompra ?? body.idSolicitacaoCompra);
+      if (!idApp || !idGsb) return json(res, 400, { error: "Informe o pedido do app (idApp) e a solicitação do GSB (idSolicitacaoCompra)." });
+      try {
+        await sbDelete(vinculoGsb.TABELA_DESCARTES, filtroDescarte(idApp, idGsb));
+      } catch (e) {
+        if (decisoesDup.tabelaAusente(e)) return json(res, 503, ERRO_TABELA_DESCARTES);
+        console.error("Falha ao desfazer descarte de vínculo");
+        return json(res, 502, { error: "Não foi possível desfazer o descarte agora." });
+      }
+      invalidarDescartesVinculo();
+      return json(res, 200, { ok: true, idApp, idSolicitacaoCompra: idGsb });
     }
 
     // ── PAGAMENTOS EM ABERTO (semana atual) — só quem tem acesso financeiro ──

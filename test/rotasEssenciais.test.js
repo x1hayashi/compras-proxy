@@ -40,7 +40,7 @@ test("lista inclui as rotas que sumiram no 9a62ce8 e o histórico", () => {
     assert.ok(n.includes(r), r);
   }
   assert.strictEqual(new Set(n).size, n.length, "sem duplicadas");
-  assert.strictEqual(ROTAS_ESSENCIAIS.length, 33);
+  assert.strictEqual(ROTAS_ESSENCIAIS.length, 38);
 });
 
 test("fonte sintético completo passa", () => {

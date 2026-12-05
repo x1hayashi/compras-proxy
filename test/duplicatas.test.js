@@ -215,9 +215,9 @@ test("index.js: /gsb/historico-solicitacoes aplica marcarDuplicatas depois de ap
   assert.ok(ini >= 0, "endpoint não encontrado");
   const fim = fonte.indexOf("if (req.method", ini + 10);
   const bloco = fonte.slice(ini, fim > ini ? fim : undefined);
-  // decisões aplicadas DEPOIS de marcarDuplicatas, a cada resposta (fora do HIST_CACHE)
-  temNoIndex(bloco, /return json\(res, 200, decisoesDup\.aplicarDecisoes\(marcarDuplicatas\(aplicarEscopo\(dados\)\), dec\.lista\)\);/);
-  temNoIndex(bloco, /return json\(res, 200, decisoesDup\.aplicarDecisoes\(marcarDuplicatas\(aplicarEscopo\(HIST_CACHE\.data\)\), dec\.lista\)\);/);
+  // decisões aplicadas DEPOIS de marcarDuplicatas, a cada resposta (fora do HIST_CACHE); vínculos do app por último
+  temNoIndex(bloco, /return json\(res, 200, await aplicarVinculosHistorico\(decisoesDup\.aplicarDecisoes\(marcarDuplicatas\(aplicarEscopo\(dados\)\), dec\.lista\)\)\);/);
+  temNoIndex(bloco, /return json\(res, 200, await aplicarVinculosHistorico\(decisoesDup\.aplicarDecisoes\(marcarDuplicatas\(aplicarEscopo\(HIST_CACHE\.data\)\), dec\.lista\)\)\);/);
   naoTemNoIndex(bloco, /json\(res, 200, aplicarEscopo\(/);
   naoTemNoIndex(bloco, /aplicarEscopo\(marcarDuplicatas\(/);
 });

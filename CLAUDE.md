@@ -35,6 +35,11 @@ A fonte da verdade é `lib/rotasEssenciais.js` (a checagem usa exatamente essa l
 - `GET /gsb/duplicidade-decisoes`
 - `PUT /gsb/duplicidade-decisoes`
 - `DELETE /gsb/duplicidade-decisoes`
+- `GET /gsb/vinculo-candidatas`
+- `PUT /gsb/vinculo-solicitacao`
+- `DELETE /gsb/vinculo-solicitacao`
+- `PUT /gsb/vinculo-descarte`
+- `DELETE /gsb/vinculo-descarte`
 - `GET /admin/debug-pagamentos`
 - `GET /gsb/estoque/saldos`
 - `GET /gsb/estoque/extrato`
