@@ -4,8 +4,10 @@
   "description": "Proxy para o app de compras - GSB Software API + Supabase",
   "main": "index.js",
   "scripts": {
+    "prestart": "node scripts/check-rotas.js",
     "start": "node index.js",
-    "test": "node --test"
+    "test": "node --test",
+    "check:rotas": "node scripts/check-rotas.js"
   },
   "engines": {
     "node": ">=18"

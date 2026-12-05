@@ -1125,7 +1125,7 @@ function readBody(req) {
 }
 
 // ── SERVER ─────────────────────────────────────────────────
-http.createServer(async (req, res) => {
+const servidor = http.createServer(async (req, res) => {
   const parsed = url.parse(req.url, true);
   const p = parsed.pathname;
 
@@ -1885,4 +1885,15 @@ http.createServer(async (req, res) => {
     console.error(e);
     json(res, 500, { error: e.message });
   }
-}).listen(PORT, () => console.log(`Compras proxy rodando na porta ${PORT}`));
+});
+
+// Trava: não sobe sem as rotas essenciais (lib/rotasEssenciais.js). Sem listen → deploy falha no Render.
+{
+  const { rotasFaltando, descreverRota } = require("./lib/rotasEssenciais");
+  const faltando = rotasFaltando(require("fs").readFileSync(__filename, "utf8"));
+  if (faltando.length) {
+    console.error("Rotas essenciais ausentes no index.js:\n" + faltando.map((r) => "  - " + descreverRota(r)).join("\n"));
+    process.exit(1);
+  }
+}
+servidor.listen(PORT, () => console.log(`Compras proxy rodando na porta ${PORT}`));
