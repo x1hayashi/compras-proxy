@@ -2,6 +2,16 @@ const http   = require("http");
 const https  = require("https");
 const url    = require("url");
 const crypto = require("crypto");
+const zlib   = require("zlib");
+const { sbGetAllIn } = require("./lib/sbGetAll");
+const { buscarCabecalhosSolicitacoes } = require("./lib/solicitacoes");
+const { criarResolvedorSetor, incluirSetorNome } = require("./lib/setores");
+const { normalizarObs, obsDaCotacao, obsDoPedido } = require("./lib/obs");
+const { destinosDoPedido } = require("./lib/destinos");
+const { completarCadeia, cruzaSemente } = require("./lib/historicoCadeia");
+const { marcarDuplicatas } = require("./lib/duplicatas");
+const estoque = require("./lib/estoque");
+const { idsCobrancaCartao, pagamentoCartaoAberto, grupoPedidoEntregue } = require("./lib/cobrancaCartao");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -79,14 +89,14 @@ const DW_URL_RAW = process.env.DW_SUPABASE_URL;
 const DW_KEY = process.env.DW_SUPABASE_KEY;
 const DW_HOSTNAME = DW_URL_RAW ? DW_URL_RAW.replace(/^https?:\/\//, "").split("/")[0] : "";
 const DW_ATIVO = !!(DW_HOSTNAME && DW_KEY);
-function dwRpc(fn, args) {
+function dwRpc(fn, args, timeoutMs = 20000) {
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(args || {});
     const req = https.request({
       hostname: DW_HOSTNAME,
       path: `/rest/v1/rpc/${fn}`,
       method: "POST",
-      timeout: 20000,
+      timeout: timeoutMs,
       headers: {
         apikey: DW_KEY,
         Authorization: `Bearer ${DW_KEY}`,
@@ -384,14 +394,6 @@ if (!DW_ATIVO) setInterval(atualizarPagamentos, 30 * 60 * 1000); // atualiza a c
 
 // ── HISTÓRICO DE SOLICITAÇÕES (direto do GSB) ──
 let HIST_CACHE = { data: [], atualizadoEm: null, atualizando: false };
-// A "busca ampliada" (órfão) refaz a busca inteira de ~15 meses em todas as tabelas — pesado em
-// memória. Alguns vínculos órfãos são permanentes (pedido antigo ainda em aberto, p.ex.) e disparariam
-// isso em TODA atualização (a cada 30 min), o que já causou estouro de heap no servidor. Por isso,
-// só permite repetir a busca ampliada no máximo 1x a cada 6h — nos ciclos intermediários, usa a
-// janela normal de 90 dias mesmo com órfão detectado (o item só fica "atrasado" por até 6h).
-let ULTIMA_BUSCA_AMPLIADA = 0;
-const INTERVALO_MIN_BUSCA_AMPLIADA = 6 * 60 * 60 * 1000;
-
 async function buscarHistorico(dataInicio, dataFim) {
   // pagamentos costuma ter data de documento bem diferente da data do pedido (parcelas, prazos etc.),
   // então busca numa janela bem mais larga que a do resto, pra não perder pagamento já quitado fora do período pedido
@@ -413,50 +415,44 @@ async function buscarHistorico(dataInicio, dataFim) {
   ]);
   // listas sem filtro de data (cadastros) já vêm prontas do cache compartilhado, atualizado a cada 6h —
   // evita rebuscar tudo isso do zero a cada detalhe/histórico consultado
+  // tipos de cobrança cujo título é de cartão de crédito (etapa "Aguardando cartão de crédito")
   const tiposCobranca = await gsbGetSeguro(gsbGet("tiposcobrancas"), "tiposcobrancas");
-  const cobrancaCartao = new Set((tiposCobranca || [])
-    .filter((t) => strLower(String(t.descricaoCobranca || "")).normalize("NFD").replace(/[\u0300-\u036f]/g, "").includes("cartao"))
-    .map((t) => String(t.idTipoCobranca)));
-  // se o cadastro não vier do GSB, cai no id conhecido de "Cartao Cred" (3)
-  if (!cobrancaCartao.size) cobrancaCartao.add("3");
+  const cobrancaCartao = idsCobrancaCartao(tiposCobranca);
   const funcionarios = CACHE.funcionarios;
   const filiais = CACHE.filiaisTodas;
   const unidadesFaturamentos = CACHE.unidadesFaturamentos;
   const fichas = CACHE.fichas;
 
-  // Um pedido/cotação recente pode apontar pra uma solicitação bem mais antiga (prazo de entrega
-  // longo, item que ficou meses cotando etc.) que não veio nessa janela de 90 dias. Só nesse caso
-  // (raro) refaz a busca de toda a cadeia (solicitação → cotação → pedido) numa janela mais larga —
-  // isso evita tanto perder o processo quanto ele aparecer "parado" numa etapa anterior por a
-  // cotação/pedido dele também não terem sido buscados na janela maior.
-  const idsConhecidos = new Set((itens || []).map((it) => String(it.idSolicitacaoCompraItem)));
-  const temOrfao =
-    (pedidosItens || []).some((pi) => pi.idSolicitacaoCompraItem && !idsConhecidos.has(String(pi.idSolicitacaoCompraItem))) ||
-    (cotacoesListas || []).some((cl) => cl.idSolicitacaoCompraItem && !idsConhecidos.has(String(cl.idSolicitacaoCompraItem)));
-
-  const podeAmpliarAgora = Date.now() - ULTIMA_BUSCA_AMPLIADA > INTERVALO_MIN_BUSCA_AMPLIADA;
-  if (temOrfao && !podeAmpliarAgora) {
-    console.log("Vínculo órfão detectado, mas busca ampliada foi pulada (rodou há menos de 6h) — evita sobrecarga de memória");
-  }
-  if (temOrfao && podeAmpliarAgora) {
-    ULTIMA_BUSCA_AMPLIADA = Date.now();
-    const dataInicioAmpliada = formatarDataGSB(somarDias(parseDataGSB(dataInicio), -365));
-    [headers, itens, cotacoes, cotacoesListas, cotacoesFornecedores, cotacoesProdutos, pedidos, pedidosItens, pedidosDestinacoes] = await Promise.all([
-      gsbGetSeguro(lerTabela("solicitacoescompras", dataInicioAmpliada, dataFim), "solicitacoescompras (busca ampliada)"),
-      gsbGetSeguro(lerTabela("solicitacoescomprasitens", dataInicioAmpliada, dataFim), "solicitacoescomprasitens (busca ampliada)"),
-      gsbGetSeguro(lerTabela("cotacoes", dataInicioAmpliada, dataFim), "cotacoes (busca ampliada)"),
-      gsbGetSeguro(lerTabela("cotacoeslistas", dataInicioAmpliada, dataFim), "cotacoeslistas (busca ampliada)"),
-      gsbGetSeguro(lerTabela("cotacoesfornecedores", dataInicioAmpliada, dataFim), "cotacoesfornecedores (busca ampliada)"),
-      gsbGetSeguro(lerTabela("cotacoesprodutos", dataInicioAmpliada, dataFim), "cotacoesprodutos (busca ampliada)"),
-      gsbGetSeguro(lerTabela("pedidoscompras", dataInicioAmpliada, dataFim), "pedidoscompras (busca ampliada)"),
-      gsbGetSeguro(lerTabela("pedidoscomprasitens", dataInicioAmpliada, dataFim), "pedidoscomprasitens (busca ampliada)"),
-      gsbGetSeguro(lerTabela("pedidoscomprasdestinacoes", dataInicioAmpliada, dataFim), "pedidoscomprasdestinacoes (busca ampliada)"),
-    ]);
-    console.log(`Vínculo órfão detectado — refeita a busca inteira de ${dataInicioAmpliada} até ${dataFim} (${(headers||[]).length} solicitações)`);
-  }
+  // Um pedido/cotação do período pode apontar pra solicitação/cotação bem mais antiga (e uma
+  // solicitação do período pode ter virado pedido depois). Fecha a cadeia pelos vínculos de id
+  // (lib/historicoCadeia): lê só as tabelas com buraco, em fatias de data novas, e fica só com as
+  // linhas vinculadas — sem trocar o dataset pela janela larga. Os cards só entram se cruzarem a
+  // semente (alguma etapa/id veio na busca do período).
+  const cadeia = await completarCadeia({
+    lerTabela: (nome, a, b, c, d) => gsbGetSeguro(lerTabela(nome, a, b, c, d), `${nome} (cadeia)`),
+    dados: {
+      solicitacoescompras: headers, solicitacoescomprasitens: itens, cotacoes, cotacoeslistas: cotacoesListas,
+      cotacoesfornecedores: cotacoesFornecedores, cotacoesprodutos: cotacoesProdutos, pedidoscompras: pedidos,
+      pedidoscomprasitens: pedidosItens, pedidoscomprasdestinacoes: pedidosDestinacoes,
+      pagamentos, notascomprasitens: notasComprasItens,
+    },
+    dataInicio, dataFim,
+    dwAtivo: DW_ATIVO,
+    faixaPagamentosLida: { ini: dataInicioPg, fim: dataFimPg },
+    log: (m) => console.log(m),
+  });
+  ({
+    solicitacoescompras: headers, solicitacoescomprasitens: itens, cotacoes, cotacoeslistas: cotacoesListas,
+    cotacoesfornecedores: cotacoesFornecedores, cotacoesprodutos: cotacoesProdutos, pedidoscompras: pedidos,
+    pedidoscomprasitens: pedidosItens, pedidoscomprasdestinacoes: pedidosDestinacoes,
+    pagamentos, notascomprasitens: notasComprasItens,
+  } = cadeia.dados);
+  const semente = cadeia.semente;
 
   const funcMap = new Map((funcionarios || []).map((f) => [String(f.idFuncionario), f.nome]));
   const filialMap = new Map((filiais || []).map((f) => [String(f.idFilial), f.siglaFilial]));
+  // idSetor -> nomeSetor (setor de consumo), pro filtro "Setor de consumo" do Histórico
+  const nomeDoSetor = criarResolvedorSetor(CACHE.setores);
   const produtoMap = new Map(CACHE.produtos.map((p) => [String(p.idProduto), p]));
   const cotacaoStatusMap = new Map((cotacoes || []).map((c) => [String(c.idCotacao), c.status]));
   const cotacaoInfoMap = new Map((cotacoes || []).map((c) => [String(c.idCotacao), {
@@ -464,6 +460,7 @@ async function buscarHistorico(dataInicio, dataFim) {
     data: c.dataCotacao,
     cotador: funcMap.get(String(c.idFuncionarioCotador)) || null,
     responsavel: funcMap.get(String(c.idFuncionarioResponsavel)) || null,
+    observacao: obsDaCotacao(c),
   }]));
   const pedidoStatusMap = new Map((pedidos || []).map((p) => [String(p.idPedidoCompra), p.statusPedido]));
 
@@ -514,6 +511,23 @@ async function buscarHistorico(dataInicio, dataFim) {
     return lista && lista.length ? lista.join("; ") : null;
   }
 
+  // idPedidoCompra -> [[destinos do item 1], [destinos do item 2], ...] (um elemento por idPedidoCompraItem)
+  const destinosPorItemDoPedido = new Map();
+  const itensPedidoVistos = new Set(); // cada idPedidoCompraItem conta uma vez
+  (pedidosItens || []).forEach((pi) => {
+    const idItem = String(pi.idPedidoCompraItem);
+    if (itensPedidoVistos.has(idItem)) return;
+    itensPedidoVistos.add(idItem);
+    const chave = String(pi.idPedidoCompra);
+    const lista = destinosPorItemDoPedido.get(chave) || [];
+    lista.push(destinoPorItemPedido.get(String(pi.idPedidoCompraItem)) || []);
+    destinosPorItemDoPedido.set(chave, lista);
+  });
+  // "📦 A, 🌱 B": destinos distintos do pedido, do mais frequente (em nº de itens) ao menos frequente.
+  function destinosTextoDoPedido(idPedidoCompra) {
+    return destinosDoPedido(destinosPorItemDoPedido.get(String(idPedidoCompra)) || []);
+  }
+
   // idUnidadeFaturamento -> idFicha (fornecedor)
   const unidadeFaturamentoParaFicha = new Map((unidadesFaturamentos || []).map((u) => [String(u.idUnidadeFaturamento), u.idFicha]));
   const fichaNomeMap = new Map((fichas || []).map((f) => [String(f.idFicha), f.razao]));
@@ -522,7 +536,8 @@ async function buscarHistorico(dataInicio, dataFim) {
   const cotacaoFornecedorMap = new Map((cotacoesFornecedores || []).map((cf) => [String(cf.idCotacaoFornecedor), { idCotacao: cf.idCotacao, idFicha: cf.idFicha, observacao: cf.observacao || null }]));
   // "{idCotacao}_{idProduto}" -> {valorUnitario, valorTotal, idFicha} do item aprovado (fornecedor vencedor)
   const itemCotacaoPreco = new Map();
-  // "{idCotacao}_{idProduto}" -> [{idFicha, fornecedor, valorUnitario, valorTotal, aprovado}] — todas as propostas (vencedoras e não vencedoras)
+  // "{idCotacao}_{idProduto}" -> [{idCotacaoFornecedor, idFicha, fornecedor, valorUnitario, valorTotal, aprovado, observacao, marcaObservacao}]
+  // — todas as propostas (vencedoras e não vencedoras). Um fornecedor pode ter 2+ propostas (marcas): o front separa por idCotacaoFornecedor.
   const itemCotacaoTodasPropostas = new Map();
   (cotacoesProdutos || []).forEach((cp) => {
     const cf = cotacaoFornecedorMap.get(String(cp.idCotacaoFornecedor));
@@ -530,6 +545,7 @@ async function buscarHistorico(dataInicio, dataFim) {
     const key = `${cf.idCotacao}_${cp.idProduto}`;
     const aprovado = strLower(cp.statusAprovado).startsWith("aprovad");
     const proposta = {
+      idCotacaoFornecedor: cp.idCotacaoFornecedor,
       idFicha: cf.idFicha,
       fornecedor: fichaNomeMap.get(String(cf.idFicha)) || null,
       valorUnitario: cp.valorUnitario,
@@ -578,7 +594,7 @@ async function buscarHistorico(dataInicio, dataFim) {
     }
     pedidosAtingidos.forEach((chave) => {
       const atual = pagamentoPorPedido.get(chave) || { valorAberto: 0, valorTotal: 0, temRegistro: false, cartaoAberto: false };
-      if (parseValorBR(pg.valorAberto) > 0.01 && cobrancaCartao.has(String(pg.idTipoCobranca))) atual.cartaoAberto = true;
+      if (pagamentoCartaoAberto(parseValorBR(pg.valorAberto), pg.idTipoCobranca, cobrancaCartao)) atual.cartaoAberto = true;
       atual.valorAberto += parseValorBR(pg.valorAberto);
       atual.valorTotal += parseValorBR(pg.valor);
       atual.temRegistro = true;
@@ -601,6 +617,8 @@ async function buscarHistorico(dataInicio, dataFim) {
       fornecedor: fornecedorDoPedido(p),
       pagamentoPago: statusPg.pago,
       pagamentoValorAberto: statusPg.valorAberto,
+      destinos: destinosTextoDoPedido(p.idPedidoCompra),
+      observacao: obsDoPedido(p),
     }];
   }));
   const clParaCotacao = new Map((cotacoesListas || []).map((cl) => [String(cl.idCotacaoLista), cl.idCotacao]));
@@ -611,6 +629,7 @@ async function buscarHistorico(dataInicio, dataFim) {
     if (!cl.idSolicitacaoCompraItem) return;
     itemParaCotacao.set(String(cl.idSolicitacaoCompraItem), {
       idCotacao: cl.idCotacao,
+      idCotacaoLista: cl.idCotacaoLista,
       status: cotacaoStatusMap.get(String(cl.idCotacao)) || null,
     });
   });
@@ -631,6 +650,8 @@ async function buscarHistorico(dataInicio, dataFim) {
   });
 
   const itensPorSolic = {};
+  // item formatado do card -> {item da solicitação, lista de cotação, item de pedido} (pra checar a semente)
+  const idsDoItemFormatado = new Map();
   (itens || []).forEach((it) => {
     const st = strLower(it.status);
     const aprovado = st.startsWith("aprovad");
@@ -644,7 +665,7 @@ async function buscarHistorico(dataInicio, dataFim) {
     const precoCot = cot ? itemCotacaoPreco.get(`${cot.idCotacao}_${it.idProduto}`) : null;
     const propostasCot = cot ? (itemCotacaoTodasPropostas.get(`${cot.idCotacao}_${it.idProduto}`) || []) : [];
     const lista = (itensPorSolic[it.idSolicitacaoCompra] = itensPorSolic[it.idSolicitacaoCompra] || []);
-    lista.push({
+    const itemFormatado = {
       produto: (prod && prod.nome) || it.descricaoProduto,
       unidade: (prod && prod.unidade) || "",
       quantidade: aprovado ? (it.quantidadeAprovada || it.quantidade) : it.quantidade,
@@ -662,7 +683,13 @@ async function buscarHistorico(dataInicio, dataFim) {
       pedidoQuantidadePedida: ped ? ped.quantidadePedida : null,
       pedidoQuantidadeEntregue: ped ? ped.quantidadeEntregue : null,
       destino: ped ? destinoDoItemPedido(ped.idPedidoCompraItem) : null,
+    };
+    idsDoItemFormatado.set(itemFormatado, {
+      idSolicitacaoCompraItem: it.idSolicitacaoCompraItem,
+      idCotacaoLista: cot ? cot.idCotacaoLista : null,
+      idPedidoCompraItem: ped ? ped.idPedidoCompraItem : null,
     });
+    lista.push(itemFormatado);
   });
 
   function classificar(itensDaSolic) {
@@ -676,7 +703,7 @@ async function buscarHistorico(dataInicio, dataFim) {
       if (!todosEntregues) return "pedido_aprovado_aberto";
       const idPedido = itensAprovados.map((it) => it.idPedidoCompra).find(Boolean);
       const statusPg = statusPagamentoDoPedido(idPedido);
-      return statusPg.pago ? "pedido_aprovado_concluido" : (statusPg.cartao ? "pedido_aguardando_cartao" : "pedido_aguardando_pagamento");
+      return grupoPedidoEntregue(statusPg);
     }
     const temPedido = itensDaSolic.some((it) => it.idPedidoCompra);
     if (temPedido) return "pedido_aberto";
@@ -711,12 +738,22 @@ async function buscarHistorico(dataInicio, dataFim) {
       const grupo = classificar(itensGrupo);
       const idCotacaoAchado = itensGrupo.map((it) => it.idCotacao).find(Boolean) || null;
       const idPedidoAchado = chave === "__sem_pedido__" ? null : chave.slice(1);
+      // só entra se alguma etapa do card veio na busca do período (semente)
+      const idsItens = itensGrupo.map((it) => idsDoItemFormatado.get(it) || {});
+      if (!cruzaSemente(semente, {
+        solicitacoes: [h.idSolicitacaoCompra],
+        itensSolicitacao: idsItens.map((x) => x.idSolicitacaoCompraItem),
+        cotacoes: itensGrupo.map((it) => it.idCotacao),
+        cotacoesListas: idsItens.map((x) => x.idCotacaoLista),
+        pedidos: [idPedidoAchado],
+        pedidosItens: idsItens.map((x) => x.idPedidoCompraItem),
+      })) return;
       const cotInfo = idCotacaoAchado ? cotacaoInfoMap.get(String(idCotacaoAchado)) : null;
       const pedInfo = idPedidoAchado ? pedidoInfoMap.get(String(idPedidoAchado)) : null;
       const idFichaCotacao = itensGrupo.map((it) => it.cotacaoIdFicha).find(Boolean) || null;
       let corSolic = corDoGrupo(grupo);
       if (grupo === "pedido_aprovado_aberto" && pedInfo && pedInfo.pagamentoPago) corSolic = "vermelho";
-      listaSolicitacoes.push({
+      listaSolicitacoes.push(incluirSetorNome({
         idSolicitacaoCompra: idPedidoAchado ? `${h.idSolicitacaoCompra}-p${idPedidoAchado}` : h.idSolicitacaoCompra,
         numeroSolicitacao: h.numeroSolicitacao,
         dataSolicitacao: h.dataSolicitacao,
@@ -738,8 +775,12 @@ async function buscarHistorico(dataInicio, dataFim) {
         fornecedorPedido: pedInfo ? pedInfo.fornecedor : null,
         pagamentoPago: pedInfo ? pedInfo.pagamentoPago : null,
         pagamentoValorAberto: pedInfo ? pedInfo.pagamentoValorAberto : null,
+        destinosPedido: pedInfo ? pedInfo.destinos : null,
         avulso: false,
-      });
+        obs: normalizarObs(h.obs),
+        obsCotacao: cotInfo ? cotInfo.observacao : null,
+        obsPedido: pedInfo ? pedInfo.observacao : null,
+      }, h.idSetor, nomeDoSetor));
     });
   });
 
@@ -753,6 +794,15 @@ async function buscarHistorico(dataInicio, dataFim) {
     .filter((p) => {
       const itensDoPedido = itensPorPedido[p.idPedidoCompra] || [];
       return itensDoPedido.length > 0 && itensDoPedido.every((pi) => !pi.idSolicitacaoCompraItem);
+    })
+    .filter((p) => {
+      const itensDoPedido = itensPorPedido[p.idPedidoCompra];
+      return cruzaSemente(semente, {
+        pedidos: [p.idPedidoCompra],
+        pedidosItens: itensDoPedido.map((pi) => pi.idPedidoCompraItem),
+        cotacoes: [p.idCotacao].concat(itensDoPedido.map((pi) => pi.idCotacaoLista && clParaCotacao.get(String(pi.idCotacaoLista)))),
+        cotacoesListas: itensDoPedido.map((pi) => pi.idCotacaoLista),
+      });
     })
     .map((p) => {
       const itensDoPedido = itensPorPedido[p.idPedidoCompra];
@@ -778,7 +828,7 @@ async function buscarHistorico(dataInicio, dataFim) {
       let grupo;
       if (!statusAprovado) grupo = "pedido_aberto";
       else if (!todosEntregues) grupo = "pedido_aprovado_aberto";
-      else grupo = statusPg.pago ? "pedido_aprovado_concluido" : (statusPg.cartao ? "pedido_aguardando_cartao" : "pedido_aguardando_pagamento");
+      else grupo = grupoPedidoEntregue(statusPg);
       let corPedido;
       if (grupo === "pedido_aberto" || grupo === "pedido_aguardando_pagamento" || grupo === "pedido_aguardando_cartao") corPedido = "amarelo";
       else if (grupo === "pedido_aprovado_aberto") corPedido = statusPg.pago ? "vermelho" : "verde";
@@ -792,7 +842,7 @@ async function buscarHistorico(dataInicio, dataFim) {
             return preco ? preco.idFicha : null;
           }).find(Boolean) || null)
         : null;
-      return {
+      return incluirSetorNome({
         idSolicitacaoCompra: `pedido-${p.idPedidoCompra}`,
         numeroSolicitacao: null,
         dataSolicitacao: null,
@@ -814,8 +864,10 @@ async function buscarHistorico(dataInicio, dataFim) {
         fornecedorPedido: fornecedorDoPedido(p),
         pagamentoPago: statusPg.pago,
         pagamentoValorAberto: statusPg.valorAberto,
+        destinosPedido: destinosTextoDoPedido(p.idPedidoCompra),
         avulso: true,
-      };
+        obsPedido: obsDoPedido(p),
+      }, p.idSetor, nomeDoSetor);
     });
 
   // ── Cotações criadas direto no GSB, sem vir de uma solicitação ──
@@ -846,6 +898,10 @@ async function buscarHistorico(dataInicio, dataFim) {
       return { c, itensRestantes };
     })
     .filter(({ itensRestantes }) => itensRestantes.length > 0)
+    .filter(({ c, itensRestantes }) => cruzaSemente(semente, {
+      cotacoes: [c.idCotacao],
+      cotacoesListas: itensRestantes.map((it) => it.idCotacaoLista),
+    }))
     .map(({ c, itensRestantes }) => {
       const statusAprovado = strLower(c.status).startsWith("aprovad");
       const itensComPreco = itensRestantes.map((it) => {
@@ -859,7 +915,7 @@ async function buscarHistorico(dataInicio, dataFim) {
         };
       });
       const idFichaCotacao = itensComPreco.map((it) => it.cotacaoIdFicha).find(Boolean) || null;
-      return {
+      return incluirSetorNome({
         idSolicitacaoCompra: `cotacao-${c.idCotacao}`,
         numeroSolicitacao: null,
         dataSolicitacao: null,
@@ -879,7 +935,8 @@ async function buscarHistorico(dataInicio, dataFim) {
         compradorPedido: null,
         responsavelPedido: null,
         avulso: true,
-      };
+        obsCotacao: obsDaCotacao(c),
+      }, c.idSetor, nomeDoSetor);
     });
 
   return listaSolicitacoes
@@ -1025,6 +1082,40 @@ function json(res, status, obj) {
   });
   res.end(JSON.stringify(obj));
 }
+// Igual a json(), mas comprime com gzip quando o cliente aceita (respostas grandes, ex.: estoque).
+function jsonGzip(req, res, status, obj) {
+  const corpo = JSON.stringify(obj);
+  const aceita = /\bgzip\b/i.test(String(req.headers["accept-encoding"] || ""));
+  if (!aceita) return json(res, status, obj);
+  const buf = zlib.gzipSync(corpo);
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+    "Content-Encoding": "gzip",
+    "Vary": "Accept-Encoding",
+    "Content-Length": buf.length,
+  });
+  res.end(buf);
+}
+
+// ── ESTOQUE (itens de uso, Kardex Produto via DW) ──────────
+// Foto de saldos em cache (10 min); uma busca compartilhada entre requisições simultâneas.
+const ESTOQUE_CACHE = estoque.criarCacheSaldos({
+  buscar: () => dwRpc("app_estoque_saldos", {
+    p_excluir_grupos: estoque.IDS_GRUPOS_FORA_DE_USO,
+    p_dias_consumo: estoque.DIAS_CONSUMO,
+  }, 90000),
+});
+function msgCurtaErroDw(e) {
+  const m = String((e && e.message) || "falha desconhecida");
+  if (/timeout/i.test(m)) return "tempo esgotado";
+  const st = m.match(/^DW (\d{3})/);
+  if (st) return `DW respondeu ${st[1]}`;
+  return m.replace(/https?:\/\/\S+/g, "").slice(0, 120);
+}
+
 function readBody(req) {
   return new Promise((resolve) => {
     let b = "";
@@ -1188,13 +1279,13 @@ http.createServer(async (req, res) => {
         const dFim = fim ? formatarDataGSB(new Date(fim + "T00:00:00")) : formatarDataGSB(new Date());
         try {
           const dados = await buscarHistorico(dInicio, dFim);
-          return json(res, 200, aplicarEscopo(dados));
+          return json(res, 200, marcarDuplicatas(aplicarEscopo(dados)));
         } catch (e) {
           return json(res, 500, { error: "Erro ao buscar histórico: " + e.message });
         }
       }
       if (Date.now() - new Date(HIST_CACHE.atualizadoEm || 0).getTime() > 30 * 60 * 1000) atualizarHistorico();
-      return json(res, 200, aplicarEscopo(HIST_CACHE.data));
+      return json(res, 200, marcarDuplicatas(aplicarEscopo(HIST_CACHE.data)));
     }
 
     // ── PAGAMENTOS EM ABERTO (semana atual) — só quem tem acesso financeiro ──
@@ -1264,6 +1355,63 @@ http.createServer(async (req, res) => {
       }
     }
 
+    // ── ESTOQUE DE USO (Kardex Produto) ──────────────────────
+    // Acesso: qualquer usuário logado (mesmo critério dos outros /gsb/*).
+    // Para restringir (ex.: só admin/financeiro), checar user.admin / user.acesso_financeiro aqui e no extrato.
+    if (req.method === "GET" && p === "/gsb/estoque/saldos") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      if (!DW_ATIVO) return json(res, 503, { error: "Base de estoque indisponível" });
+      let foto;
+      try {
+        foto = await ESTOQUE_CACHE.obter();
+      } catch (e) {
+        console.error("Erro ao buscar estoque no DW:", msgCurtaErroDw(e));
+        return json(res, 502, { error: "Erro ao buscar estoque: " + msgCurtaErroDw(e) });
+      }
+      return jsonGzip(req, res, 200, {
+        atualizadoEm: foto.atualizadoEm,
+        desatualizado: foto.desatualizado,
+        diasConsumo: estoque.DIAS_CONSUMO,
+        gruposExcluidos: estoque.GRUPOS_FORA_DE_USO.map((g) => ({ id: g.id, nome: g.nome })),
+        itens: foto.itens,
+      });
+    }
+
+    if (req.method === "GET" && p === "/gsb/estoque/extrato") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      const prm = estoque.validarParamsExtrato(parsed.query);
+      if (!prm.ok) return json(res, 400, { error: "Parâmetros inválidos: " + prm.erro });
+      if (!DW_ATIVO) return json(res, 503, { error: "Base de estoque indisponível" });
+      let foto;
+      try {
+        foto = await ESTOQUE_CACHE.obter();
+      } catch (e) {
+        return json(res, 502, { error: "Erro ao buscar estoque: " + msgCurtaErroDw(e) });
+      }
+      // Só lê kardex de itens que estão na foto de uso (fora do filtro de uso → 404).
+      if (!foto.chaves.has(estoque.chaveItem(prm.filial, prm.local, prm.produto))) {
+        return json(res, 404, { error: "Item não encontrado no estoque de uso" });
+      }
+      try {
+        const linhas = await dwRpc("app_estoque_extrato", {
+          p_filial: prm.filial,
+          p_local: prm.local,
+          p_produto: prm.produto,
+          p_ini: prm.inicio,
+          p_fim: prm.fim,
+        });
+        return jsonGzip(req, res, 200, {
+          filial: prm.filial, local: prm.local, produto: prm.produto,
+          itens: Array.isArray(linhas) ? linhas : [],
+        });
+      } catch (e) {
+        console.error("Erro ao buscar extrato no DW:", msgCurtaErroDw(e));
+        return json(res, 502, { error: "Erro ao buscar extrato: " + msgCurtaErroDw(e) });
+      }
+    }
+
     if (req.method === "GET" && p === "/gsb/pagamentos-abertos") {
       const user = await getSession(req);
       if (!user) return json(res, 401, { error: "Não autenticado" });
@@ -1327,8 +1475,8 @@ http.createServer(async (req, res) => {
         let dataValida = null;
         if (dataRef) {
           // já sabemos a data exata do pedido (veio da tela de Pagamentos) — busca só perto dela,
-          // bem mais rápido. Se a solicitação de origem for muito mais antiga, a própria busca
-          // ampliada (órfão) do buscarHistorico já resolve isso sozinha.
+          // bem mais rápido. Se a solicitação de origem for muito mais antiga, o buscarHistorico
+          // segue os vínculos de id (lib/historicoCadeia) e traz a cadeia completa sozinho.
           const dataParte = dataRef.split(" ")[0].split("T")[0]; // remove hora, se vier junto (ex: "2026-09-02 00:00:00")
           const d = new Date(dataParte + "T00:00:00");
           if (!isNaN(d.getTime())) dataValida = d;
@@ -1358,13 +1506,13 @@ http.createServer(async (req, res) => {
     if (req.method === "GET" && p === "/solicitacoes") {
       const user = await getSession(req);
       if (!user) return json(res, 401, { error: "Não autenticado" });
-      const filtro = escopoSomenteMeus(user, parsed.query) ? `&user_id=eq.${user.id}` : "";
-      const cabecalhos = await sbGet("solicitacoescompras", `select=*${filtro}&order=criado_em.desc`);
+      const userId = escopoSomenteMeus(user, parsed.query) ? user.id : undefined;
+      const cabecalhos = await buscarCabecalhosSolicitacoes(sbGet, { userId });
       const ids = (cabecalhos || []).map((c) => c.id);
       let itens = [];
-      if (ids.length) itens = await sbGet("solicitacoescompras_itens", `solicitacao_id=in.(${ids.join(",")})`);
+      if (ids.length) itens = await sbGetAllIn(sbGet, "solicitacoescompras_itens", "solicitacao_id", ids);
       let anexos = [];
-      if (ids.length) anexos = await sbGet("solicitacoescompras_anexos", `solicitacao_id=in.(${ids.join(",")})&select=id,solicitacao_id,item_id,nome,tipo,tamanho,transcricao`);
+      if (ids.length) anexos = await sbGetAllIn(sbGet, "solicitacoescompras_anexos", "solicitacao_id", ids, "select=id,solicitacao_id,item_id,nome,tipo,tamanho,transcricao");
       const anexosPorItem = {};
       const anexosDaSolicitacao = {};
       (anexos || []).forEach((a) => {
