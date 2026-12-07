@@ -79,6 +79,15 @@ lista **no mesmo commit**. Rota nova importante: acrescente nos dois.
 - `npm start` também roda `prestart` (`scripts/check-rotas.js`) antes. Vale para os dois
   start commands possíveis no painel (`npm start` ou `node index.js`).
 
+## Escopo Minhas/Todas (`lib/escopo.js`, testado em `test/escopo.test.js`)
+- `escopoSomenteMeus(user, query)` vale para **qualquer sessão autenticada**: `meus=0` → todas, `meus=1` → só as dela.
+  Sem `meus`: admin vê todas; demais só as dele. Usado em `GET /solicitacoes`, `GET /gsb/historico-solicitacoes`
+  e `GET /gsb/historico-vinculos`.
+- É só visualização: valores/pagamento continuam ocultos sem admin/`acesso_financeiro`; escritas e exclusões
+  mantêm as checagens próprias (admin, dono, pendente).
+- `GET /anexos/:id/url` (leitura) é liberado a qualquer sessão, para abrir anexos de cards de outras pessoas em
+  "Todas". Upload (`POST /anexos/upload-url`) e `DELETE /anexos/…` continuam só admin ou dono.
+
 ## Desempenho (tela inicial) — não desfazer sem motivo
 - `json()` usa `lib/resposta.js`: gzip assíncrono (corpo ≥ 1 KB e `Accept-Encoding: gzip`),
   `Server-Timing: app;dur=…` (exposto no CORS) e log `[lenta]` (> 1,5 s; só método + caminho).

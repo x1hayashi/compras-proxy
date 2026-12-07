@@ -20,6 +20,8 @@ const historicoNoCard = require("./lib/historicoNoCard");
 const { parseValorBR } = require("./lib/valores");
 const { montarHistorico } = require("./lib/montarHistorico");
 const detalhePedido = require("./lib/detalhePedido");
+// Minhas/Todas: qualquer sessão alterna (meus=0 → todas, meus=1 → só as dela); default admin=todas, demais=minhas.
+const { escopoSomenteMeus } = require("./lib/escopo");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -84,10 +86,6 @@ function solicitacaoEhDoUsuario(s, user) {
     return pessoas.some((n) => tokensNomeSrv(n).join(" ") === alvo);
   }
   return pessoas.some((n) => mesmaPessoaSrv(n, user.nome));
-}
-// Admin vê tudo se pedir (meus=0); os demais SEMPRE só veem o que é deles.
-function escopoSomenteMeus(user, query) {
-  return !user.admin || String(query.meus) === "1";
 }
 
 // ── DATA WAREHOUSE (projeto Supabase "gsb-dw", carregado automaticamente do GSB) ──
@@ -1689,10 +1687,8 @@ const servidor = http.createServer(async (req, res) => {
       const rows = await sbGet("solicitacoescompras_anexos", `id=eq.${id}&select=id,nome,caminho,solicitacao_id`);
       const a = rows && rows[0];
       if (!a) return json(res, 404, { error: "Anexo não encontrado" });
-      if (!user.admin) {
-        const s = await sbGet("solicitacoescompras", `id=eq.${a.solicitacao_id}&select=user_id`);
-        if (!s || !s[0] || String(s[0].user_id) !== String(user.id)) return json(res, 403, { error: "Sem permissão" });
-      }
+      // Leitura liberada a qualquer sessão: em "Todas" o usuário vê cards de outras pessoas e precisa abrir o anexo.
+      // Upload (POST /anexos/upload-url) e exclusão (DELETE /anexos/…) continuam só admin ou dono.
       const assinado = await sbStorageReq("POST", `/object/sign/${BUCKET_ANEXOS}/${a.caminho}`, { expiresIn: 300 });
       if (!assinado || !assinado.signedURL) return json(res, 500, { error: "Não foi possível gerar o link do arquivo" });
       return json(res, 200, { url: `https://${SB_HOSTNAME}/storage/v1${assinado.signedURL}`, nome: a.nome });
