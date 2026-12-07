@@ -1765,7 +1765,8 @@ const servidor = http.createServer(async (req, res) => {
         desatualizado: foto.desatualizado,
         diasConsumo: estoque.DIAS_CONSUMO,
         gruposExcluidos: estoque.GRUPOS_FORA_DE_USO.map((g) => ({ id: g.id, nome: g.nome })),
-        itens: foto.itens,
+        // Sigla do local aplicada na resposta (cadastro de locais atual), fora do cache de saldos.
+        itens: estoque.aplicarSiglasLocais(foto.itens, CACHE.locaisEstoque),
       });
     }
 
