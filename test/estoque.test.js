@@ -7,6 +7,7 @@ const {
   GRUPOS_FORA_DE_USO, IDS_GRUPOS_FORA_DE_USO, DIAS_CONSUMO,
   enriquecerSaldos, chaveItem, criarCacheSaldos, validarParamsExtrato,
   GRUPOS_INSUMO, IDS_GRUPOS_INSUMO, ehInsumo, rotuloLocal, aplicarSiglasLocais,
+  chaveFilialProduto, metricasConsumo, resumirConsumoPorFilial, aplicarConsumoPorFilial, fonteConsumo,
 } = require("../lib/estoque");
 
 function linha(extra = {}) {
@@ -150,7 +151,8 @@ test("enriquecerSaldos: consumo mensal e cobertura", () => {
 });
 
 test("enriquecerSaldos: sem consumo → consumoMensal 0 e cobertura null", () => {
-  const [a, b, c] = enriquecerSaldos([linha({ consumo: 0 }), linha({ consumo: null }), linha({ saldo: 0, consumo: 50 })]);
+  // produtos diferentes: o consumo agora é agrupado por filial + produto
+  const [a, b, c] = enriquecerSaldos([linha({ consumo: 0 }), linha({ idProduto: 501, consumo: null }), linha({ idProduto: 502, saldo: 0, consumo: 50 })]);
   assert.strictEqual(a.consumoMensal, 0); assert.strictEqual(a.coberturaDias, null);
   assert.strictEqual(b.consumoMensal, 0); assert.strictEqual(b.coberturaDias, null);
   assert.ok(c.consumoMensal > 0);         assert.strictEqual(c.coberturaDias, null);
@@ -308,4 +310,131 @@ test("index.js: nenhum segredo novo nas linhas de estoque", () => {
   }
   const lib = fs.readFileSync(path.join(__dirname, "..", "lib", "estoque.js"), "utf8");
   assert.doesNotMatch(lib, /eyJ[A-Za-z0-9_-]{10,}|process\.env|apikey|https?:\/\//i);
+});
+
+// ── consumo e cobertura por FILIAL ──
+const perto = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} ≠ ${b}`);
+
+test("filial (RPC antiga): consumo só num local → todos os locais mostram o consumo da filial", () => {
+  const r = enriquecerSaldos([
+    linha({ idLocal: 10, saldo: 100, consumo: 365 }),
+    linha({ idLocal: 11, local: "OFICINA", saldo: 265, consumo: 0 }),
+  ]);
+  assert.strictEqual(r.length, 2);
+  for (const i of r) {
+    assert.strictEqual(i.consumoFilial, 365);
+    assert.strictEqual(i.saldoFilial, 365);
+    assert.strictEqual(i.fonteConsumoFilial, "kardex");
+    assert.strictEqual(i.consumoMensal, 30);
+    assert.strictEqual(i.coberturaDias, 365); // saldo somado 365 ÷ (365/365)
+  }
+  assert.strictEqual(r[0].consumo, 365);      // consumo do local mantido (auditoria)
+  assert.strictEqual(r[1].consumo, 0);
+  assert.strictEqual(r[1].saldo, 265);        // saldo continua por local
+});
+
+test("filial (RPC antiga): soma o F_UTIL de todos os locais da filial", () => {
+  const r = enriquecerSaldos([linha({ idLocal: 10, consumo: 100 }), linha({ idLocal: 11, consumo: "265" })]);
+  assert.ok(r.every((i) => i.consumoFilial === 365 && i.saldoFilial === 200 && i.coberturaDias === 200));
+});
+
+test("filial: filiais diferentes (e produtos diferentes) não se misturam", () => {
+  const r = enriquecerSaldos([
+    linha({ filial: 1, idLocal: 10, saldo: 50, consumo: 365 }),
+    linha({ filial: 2, idLocal: 10, saldo: 70, consumo: 730 }),
+    linha({ filial: 1, idLocal: 11, idProduto: 999, saldo: 10, consumo: 0 }),
+  ]);
+  assert.strictEqual(r[0].consumoFilial, 365); assert.strictEqual(r[0].saldoFilial, 50);
+  assert.strictEqual(r[1].consumoFilial, 730); assert.strictEqual(r[1].saldoFilial, 70);
+  assert.strictEqual(r[1].coberturaDias, 35);
+  assert.strictEqual(r[2].consumoFilial, 0);   assert.strictEqual(r[2].coberturaDias, null);
+  assert.notStrictEqual(chaveFilialProduto(1, 500), chaveFilialProduto(2, 500));
+  assert.strictEqual(chaveFilialProduto("1", "500"), chaveFilialProduto(1, 500));
+});
+
+test("filial (RPC nova): consumoFilial vence a soma de consumo e não é somado por local", () => {
+  const r = enriquecerSaldos([
+    linha({ idLocal: 10, saldo: 100, consumo: 999, consumoFilial: 365 }),
+    linha({ idLocal: 11, saldo: 265, consumo: 999, consumoFilial: "365" }),
+  ]);
+  for (const i of r) {
+    assert.strictEqual(i.consumoFilial, 365);  // não 730, não 1998
+    assert.strictEqual(i.fonteConsumoFilial, "rpc");
+    assert.strictEqual(i.coberturaDias, 365);
+  }
+  assert.strictEqual(fonteConsumo(r), "utilizacao-com-destino");
+  assert.strictEqual(fonteConsumo(enriquecerSaldos([linha()])), "kardex-f_util");
+  assert.strictEqual(fonteConsumo(null), "kardex-f_util");
+});
+
+test("filial (RPC nova): consumoFilial = 0 com consumo > 0 (utilização sem destino) → 0 e cobertura null", () => {
+  const [i] = enriquecerSaldos([linha({ consumo: 500, consumoFilial: 0, consumoFilialSemDestino: "500" })]);
+  assert.strictEqual(i.consumoFilial, 0);
+  assert.strictEqual(i.consumoMedio, 0); assert.strictEqual(i.consumoMensal, 0); assert.strictEqual(i.consumoAnual, 0);
+  assert.strictEqual(i.coberturaDias, null);
+  assert.strictEqual(i.consumoFilialSemDestino, 500);
+  assert.strictEqual(i.consumo, 500);
+});
+
+test("filial: consumoFilial nulo/vazio na linha → cai na soma do kardex", () => {
+  const r = enriquecerSaldos([linha({ idLocal: 10, consumo: 100, consumoFilial: null }), linha({ idLocal: 11, consumo: 265, consumoFilial: "" })]);
+  assert.ok(r.every((i) => i.consumoFilial === 365 && i.fonteConsumoFilial === "kardex"));
+});
+
+test("filial: insumo → anual e demais → mensal, sobre a base da filial", () => {
+  const ins = enriquecerSaldos([
+    linha({ idGrupo: 2, idLocal: 10, consumo: 60, diasConsumo: 180 }),
+    linha({ idGrupo: 2, idLocal: 11, consumo: 30, diasConsumo: 180 }),
+  ]);
+  for (const i of ins) {
+    assert.strictEqual(i.baseConsumo, "ano");
+    assert.strictEqual(i.consumoAnual, 182.5);   // 90 × 365/180
+    assert.strictEqual(i.consumoMedio, 182.5);
+    assert.strictEqual(i.coberturaDias, 400);    // saldo 200 ÷ (90/180)
+  }
+  const dem = enriquecerSaldos([linha({ idLocal: 10, consumo: 300 }), linha({ idLocal: 11, consumo: 65 })]);
+  for (const i of dem) { assert.strictEqual(i.baseConsumo, "mes"); assert.strictEqual(i.consumoMedio, 30); }
+});
+
+test("filial: saldo zero, strings numéricas e linhas inválidas", () => {
+  const r = enriquecerSaldos([
+    linha({ filial: "1", idLocal: "10", idProduto: "500", saldo: "0", consumo: "73" }),
+    linha({ idLocal: 11, saldo: 0, consumo: 0 }),
+    null, linha({ idProduto: "x" }), { filial: 1 },
+  ]);
+  assert.strictEqual(r.length, 2);
+  for (const i of r) {
+    assert.strictEqual(i.saldoFilial, 0); assert.strictEqual(i.consumoFilial, 73);
+    assert.strictEqual(i.coberturaDias, null); perto(i.consumoMensal, 6);
+  }
+  assert.deepStrictEqual(aplicarConsumoPorFilial(null), []);
+  assert.strictEqual(resumirConsumoPorFilial([null, {}, "x"]).size, 0);
+});
+
+test("filial: transferências nunca contam — só consumo (F_UTIL) / consumoFilial são lidos", () => {
+  // campos que não são consumo (inclusive nomes de transferência) são ignorados
+  const [i] = enriquecerSaldos([linha({
+    consumo: 0, F_UTIL_TR_SAIDA: 999, F_UTIL_TR_ENTRADA: 999, transferencias: 999, saidas: 999, entradas: 999,
+  })]);
+  assert.strictEqual(i.consumoFilial, 0);
+  assert.strictEqual(i.coberturaDias, null);
+  const lib = fs.readFileSync(path.join(__dirname, "..", "lib", "estoque.js"), "utf8");
+  const fn = lib.slice(lib.indexOf("function resumirConsumoPorFilial"), lib.indexOf("function aplicarConsumoPorFilial"));
+  const lidos = [...fn.matchAll(/\bit\.([A-Za-z_]+)/g)].map((m) => m[1]);
+  assert.deepStrictEqual([...new Set(lidos)].sort(), ["consumo", "consumoFilial", "diasConsumo", "filial", "idProduto", "saldo"]);
+});
+
+test("metricasConsumo e aplicarConsumoPorFilial: não mutam e são puras", () => {
+  assert.deepStrictEqual(metricasConsumo({ consumoJanela: 365, saldo: 100, diasConsumo: 365, idGrupo: 3 }),
+    { consumoAnual: 365, consumoMensal: 30, baseConsumo: "ano", consumoMedio: 365, coberturaDias: 100 });
+  assert.strictEqual(metricasConsumo({ consumoJanela: 0, saldo: 100 }).coberturaDias, null);
+  const ent = [{ filial: 1, idLocal: 1, idProduto: 1, saldo: 5, consumo: 10, diasConsumo: 365 }];
+  const copia = JSON.parse(JSON.stringify(ent));
+  aplicarConsumoPorFilial(ent);
+  assert.deepStrictEqual(ent, copia);
+});
+
+test("index.js: saldos devolvem consumoFonte (utilização com destino × kardex)", () => {
+  const saldos = blocoDaRota("/gsb/estoque/saldos");
+  assert.match(saldos, /consumoFonte:\s*estoque\.fonteConsumo\(foto\.itens\)/);
 });

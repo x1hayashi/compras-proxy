@@ -1764,6 +1764,9 @@ const servidor = http.createServer(async (req, res) => {
         atualizadoEm: foto.atualizadoEm,
         desatualizado: foto.desatualizado,
         diasConsumo: estoque.DIAS_CONSUMO,
+        // Base do consumo médio (sempre da FILIAL): "utilizacao-com-destino" (RPC nova, consumoFilial)
+        // ou "kardex-f_util" (RPC antiga, soma das saídas F_UTIL dos locais). Transferências nunca contam.
+        consumoFonte: estoque.fonteConsumo(foto.itens),
         gruposExcluidos: estoque.GRUPOS_FORA_DE_USO.map((g) => ({ id: g.id, nome: g.nome })),
         // Sigla do local aplicada na resposta (cadastro de locais atual), fora do cache de saldos.
         itens: estoque.aplicarSiglasLocais(foto.itens, CACHE.locaisEstoque),
