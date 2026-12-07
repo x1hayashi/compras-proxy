@@ -677,14 +677,13 @@ async function buscarHistorico(dataInicio, dataFim) {
   // item formatado do card -> {item da solicitação, lista de cotação, item de pedido} (pra checar a semente)
   const idsDoItemFormatado = new Map();
   (itens || []).forEach((it) => {
-    const st = strLower(it.status);
-    const aprovado = st.startsWith("aprovad");
-    const aguardando = st.includes("aguardando");
+    const aprovado = historicoNoCard.statusAprovado(it.status);
     const cot = itemParaCotacao.get(String(it.idSolicitacaoCompraItem)) || null;
     const ped = itemParaPedido.get(String(it.idSolicitacaoCompraItem)) || null;
     // só ignora o item se ele realmente não tem status relevante NEM progrediu pra cotação/pedido —
-    // um texto de status diferente do esperado não pode fazer um pedido já existente sumir do app
-    if (!aprovado && !aguardando && !cot && !ped) return;
+    // um texto de status diferente do esperado não pode fazer um pedido já existente sumir do app.
+    // "Pendente" conta como aguardando aprovação (vai para o grupo "aberto").
+    if (!historicoNoCard.itemEntraNoHistorico(it.status, cot || ped)) return;
     const prod = produtoMap.get(String(it.idProduto));
     const precoCot = cot ? itemCotacaoPreco.get(`${cot.idCotacao}_${it.idProduto}`) : null;
     const propostasCot = cot ? (itemCotacaoTodasPropostas.get(`${cot.idCotacao}_${it.idProduto}`) || []) : [];
@@ -737,8 +736,7 @@ async function buscarHistorico(dataInicio, dataFim) {
     const temCotacao = itensDaSolic.some((it) => it.idCotacao);
     if (temCotacao) return "em_cotacao";
     // sem cotação nem pedido ainda: separa quem já foi aprovado de quem ainda aguarda aprovação
-    const todosAprovados = itensDaSolic.every((it) => strLower(it.status).startsWith("aprovad"));
-    return todosAprovados ? "aprovada_sem_cotacao" : "aberto";
+    return historicoNoCard.grupoSemCotacaoNemPedido(itensDaSolic);
   }
   function corDoGrupo(grupo) {
     if (["pedido_aprovado_concluido", "pedido_aprovado_aberto", "cotacao_aprovada", "aprovada_sem_cotacao"].includes(grupo)) return "verde";

@@ -195,3 +195,51 @@ test("rota GET /gsb/historico-vinculos: no index.js, em ROTAS_ESSENCIAIS, com se
   assert.match(fonte, /invalidar\.push\(CACHE_HIST_VINCULOS\)/);
   assert.match(fonte, /notasPedido: pedInfo && pedInfo\.notas\.length/);
 });
+
+// ── Itens "Pendente" no Histórico (buscarHistorico usa itemEntraNoHistorico/grupoSemCotacaoNemPedido) ──
+test("filtro do Histórico: Pendente entra (aguardando aprovação); Aprovado/aguardando/cot/ped seguem; outros não vazam", () => {
+  ["Pendente", "PENDENTE", " pendente "].forEach((s) => assert.strictEqual(h.itemEntraNoHistorico(s, null), true, s));
+  assert.strictEqual(h.statusAguardaAprovacao("Pendente"), true);
+  assert.strictEqual(h.itemEntraNoHistorico("Aprovado", null), true);
+  assert.strictEqual(h.itemEntraNoHistorico("Aprovada parcialmente", null), true);
+  assert.strictEqual(h.itemEntraNoHistorico("Aguardando aprovação", null), true);
+  assert.strictEqual(h.itemEntraNoHistorico("Reprovado", { idCotacao: 1 }), true); // já tem cotação
+  assert.strictEqual(h.itemEntraNoHistorico("Cancelado", { idPedidoCompra: 2 }), true); // já tem pedido
+  ["Reprovado", "Cancelado", "", null, undefined].forEach((s) => assert.strictEqual(h.itemEntraNoHistorico(s, null), false, String(s)));
+});
+
+test("grupo sem cotação nem pedido: Pendente → aberto; todos aprovados → aprovada_sem_cotacao", () => {
+  assert.strictEqual(h.grupoSemCotacaoNemPedido([{ status: "Pendente" }, { status: "Pendente" }]), "aberto");
+  assert.strictEqual(h.grupoSemCotacaoNemPedido([{ status: "Aprovado" }, { status: "Pendente" }]), "aberto");
+  assert.strictEqual(h.grupoSemCotacaoNemPedido([{ status: "Aguardando aprovação" }]), "aberto");
+  assert.strictEqual(h.grupoSemCotacaoNemPedido([{ status: "Aprovado" }, { status: "aprovada" }]), "aprovada_sem_cotacao");
+  assert.ok(h.GRUPOS.includes("aberto"));
+});
+
+test("buscarHistorico usa o filtro/grupo do módulo (Pendente não é mais descartado)", () => {
+  const ini = fonte.indexOf("async function buscarHistorico");
+  assert.ok(ini > 0);
+  const trecho = fonte.slice(ini, ini + 60000);
+  assert.match(trecho, /historicoNoCard\.itemEntraNoHistorico\(it\.status, cot \|\| ped\)/);
+  assert.match(trecho, /return historicoNoCard\.grupoSemCotacaoNemPedido\(itensDaSolic\)/);
+  assert.doesNotMatch(trecho, /!aprovado && !aguardando && !cot && !ped/);
+});
+
+test("historico-vinculos: solicitação só com itens Pendente (grupo aberto) casa por número + filial e gera resumo", async () => {
+  // espelha o caso real: app sem id_solicitacao_compra_gsb, só número + filial HGO
+  const itens = [{ produto: "Cimento", quantidade: "10", unidade: "SC", status: "Pendente" }];
+  assert.ok(itens.every((it) => h.itemEntraNoHistorico(it.status, null)));
+  const cards = [
+    card("46541", { numeroSolicitacao: "49481", grupo: h.grupoSemCotacaoNemPedido(itens), itens }),
+    card("46547", { numeroSolicitacao: "49487", grupo: "aberto", itens, filialSigla: "HBA" }), // outra filial: não casa
+  ];
+  const linhas = [
+    app({ id: 606, numero_solicitacao_gsb: "49481", id_solicitacao_compra_gsb: null }),
+    app({ id: 608, numero_solicitacao_gsb: "49487", id_solicitacao_compra_gsb: null, data_solicitacao: "2026-11-20" }),
+  ];
+  const r = await h.montarHistoricoVinculos({ linhasApp: linhas, cards, cacheCarregado: true, hojeIso: "2026-12-05",
+    podeVerFinanceiro: true, buscarJanela: async () => [] });
+  assert.deepStrictEqual(Object.keys(r.resumos), ["606"]);
+  assert.deepStrictEqual(r.naoEncontrados, ["608"]);
+  assert.deepStrictEqual(r.resumos["606"].linhaDoTempo.filter((p) => p.atual).map((p) => p.chave), ["aprovacao"]);
+});
