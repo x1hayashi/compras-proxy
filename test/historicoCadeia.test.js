@@ -208,11 +208,15 @@ const naoTemNoIndex = (fonte, re) => assert.ok(!re.test(fonte), "padrão indevid
 
 test("index.js: buscarHistorico completa a cadeia por ids e filtra pela semente", () => {
   const fonte = fonteIndex();
-  temNoIndex(fonte, /const \{ completarCadeia, cruzaSemente \} = require\("\.\/lib\/historicoCadeia"\)/);
-  temNoIndex(fonte, /async function buscarHistorico\([^]*?await completarCadeia\(\{[^]*?\} = cadeia\.dados\);[^]*?const funcMap = new Map/);
-  temNoIndex(fonte, /if \(!cruzaSemente\(semente, \{\n\s*solicitacoes: \[h\.idSolicitacaoCompra\]/);
-  temNoIndex(fonte, /const pedidosAvulsos = [^]*?cruzaSemente\(semente, \{\n\s*pedidos: \[p\.idPedidoCompra\]/);
-  temNoIndex(fonte, /const cotacoesAvulsas = [^]*?cruzaSemente\(semente, \{\n\s*cotacoes: \[c\.idCotacao\]/);
+  // a montagem dos cards (com o filtro cruzaSemente) foi extraída para lib/montarHistorico.js
+  const monta = require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "lib", "montarHistorico.js"), "utf8");
+  temNoIndex(fonte, /const \{ completarCadeia \} = require\("\.\/lib\/historicoCadeia"\)/);
+  temNoIndex(monta, /const \{ cruzaSemente \} = require\("\.\/historicoCadeia"\)/);
+  temNoIndex(fonte, /async function buscarHistorico\([^]*?await completarCadeia\(\{[^]*?return montarHistorico\(cadeia\.dados, \{ semente: cadeia\.semente,/);
+  temNoIndex(monta, /function montarHistorico\([^]*?const funcMap = new Map/);
+  temNoIndex(monta, /if \(!cruzaSemente\(semente, \{\n\s*solicitacoes: \[h\.idSolicitacaoCompra\]/);
+  temNoIndex(monta, /const pedidosAvulsos = [^]*?cruzaSemente\(semente, \{\n\s*pedidos: \[p\.idPedidoCompra\]/);
+  temNoIndex(monta, /const cotacoesAvulsas = [^]*?cruzaSemente\(semente, \{\n\s*cotacoes: \[c\.idCotacao\]/);
   temNoIndex(fonte, /async function atualizarHistorico\(\)[^]*?HIST_CACHE\.data = await buscarHistorico\(/);
 });
 

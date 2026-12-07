@@ -108,7 +108,7 @@ test("mesmoFornecedorCards: regra pura (id > nome; ausente ou sem cruzamento →
 });
 
 test("index.js: idFichaPedido vai no pedidoInfoMap e nos cards do Histórico", () => {
-  const fonte = require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "index.js"), "utf8");
+  const fonte = ["index.js", "lib/montarHistorico.js"].map((f) => require("node:fs").readFileSync(require("node:path").join(__dirname, "..", f), "utf8")).join("\n"); // montagem em lib/montarHistorico.js
   const ini = fonte.indexOf("const pedidoInfoMap = new Map(");
   assert.ok(ini >= 0);
   assert.match(fonte.slice(ini, fonte.indexOf("}));", ini)), /idFicha: idFichaDoPedido\(p\)/);

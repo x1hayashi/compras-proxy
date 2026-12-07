@@ -191,7 +191,7 @@ test("decisões gravadas continuam valendo por par (diferentes some; duplicidade
 });
 
 test("index.js: itens da solicitação e do pedido avulso levam idProduto", () => {
-  const fonte = require("fs").readFileSync(require("path").join(__dirname, "..", "index.js"), "utf8");
+  const fonte = require("fs").readFileSync(require("path").join(__dirname, "..", "lib", "montarHistorico.js"), "utf8"); // extraído do index.js
   const ini = fonte.indexOf("const itemFormatado = {");
   assert.ok(ini >= 0);
   assert.match(fonte.slice(ini, fonte.indexOf("};", ini)), /idProduto: it\.idProduto/);

@@ -90,6 +90,11 @@ test("exclusão de solicitação: não-admin só a própria pendente", () => {
 });
 
 test("pagamentos continuam admin ou acesso_financeiro", () => {
-  const n = (fonte().match(/if \(!user\.admin && !user\.acesso_financeiro\) return json\(res, 403/g) || []).length;
+  const nIndex = (fonte().match(/if \(!user\.admin && !user\.acesso_financeiro\) return json\(res, 403/g) || []).length;
+  const detalhe = fs.readFileSync(path.join(__dirname, "..", "lib", "detalhePedido.js"), "utf8");
+  const nDetalhe = (detalhe.match(/!user\.admin && !user\.acesso_financeiro\) return \{ status: 403/g) || []).length;
+  assert.ok(nIndex >= 1, "esperado >= 1 checagem de acesso financeiro no index.js, achou " + nIndex);
+  assert.ok(nDetalhe >= 1, "esperado >= 1 checagem de acesso financeiro em lib/detalhePedido.js, achou " + nDetalhe);
+  const n = nIndex + nDetalhe;
   assert.ok(n >= 2, "esperado >= 2 checagens de acesso financeiro, achou " + n);
 });

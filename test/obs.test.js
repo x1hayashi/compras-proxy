@@ -18,14 +18,15 @@ test("normalizarObs: vazio, só espaços, nulo ou ausente → null", () => {
 
 test("index.js inclui obs (h.obs) no card de solicitação do buscarHistorico", () => {
   // checagem estática: index.js sobe o servidor ao ser importado
-  const fonte = require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "index.js"), "utf8");
-  assert.ok(/require\("\.\/lib\/obs"\)/.test(fonte), "index.js deve importar lib/obs");
+  const fonte = ["index.js", "lib/montarHistorico.js"].map((f) => require("node:fs").readFileSync(require("node:path").join(__dirname, "..", f), "utf8")).join("\n"); // montagem em lib/montarHistorico.js
+  assert.ok(/require\("\.\/(lib\/)?obs"\)/.test(fonte), "index.js deve importar lib/obs");
   assert.ok(/obs: normalizarObs\(h\.obs\),\n(\s*obs(Cotacao|Pedido): [^\n]*\n)*\s*\}, h\.idSetor, nomeDoSetor\)\);/.test(fonte), "card de solicitação deve ter obs: normalizarObs(h.obs)");
 });
 
 // ── Observação da cotação ──
 const { obsDaCotacao } = require("../lib/obs");
-const fonteIndex = () => require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "index.js"), "utf8");
+// a montagem dos cards fica em lib/montarHistorico.js (extraída do buscarHistorico): lê os dois
+const fonteIndex = () => ["index.js", "lib/montarHistorico.js"].map((f) => require("node:fs").readFileSync(require("node:path").join(__dirname, "..", f), "utf8")).join("\n");
 // Asserts sem despejar o fonte do index.js na saída em caso de falha.
 const temNoIndex = (fonte, re) => assert.ok(re.test(fonte), "padrão não encontrado em index.js: " + re.source);
 const naoTemNoIndex = (fonte, re) => assert.ok(!re.test(fonte), "padrão indevido em index.js: " + re.source);
@@ -47,7 +48,7 @@ test("obsDaCotacao: vazio, só espaços, nulo, ausente ou sem cotação → null
 
 test("index.js: cotacaoInfoMap guarda a observação da cotação via obsDaCotacao", () => {
   const fonte = fonteIndex();
-  temNoIndex(fonte, /const \{ normalizarObs, obsDaCotacao(, obsDoPedido)? \} = require\("\.\/lib\/obs"\)/);
+  temNoIndex(fonte, /const \{ normalizarObs, obsDaCotacao(, obsDoPedido)? \} = require\("\.\/(lib\/)?obs"\)/);
   temNoIndex(fonte, /const cotacaoInfoMap = new Map\([^]*?observacao: obsDaCotacao\(c\),\n\s*\}\]\)\);/);
 });
 
@@ -89,7 +90,7 @@ test("obsDoPedido não usa obs da solicitação nem da cotação", () => {
 
 test("index.js: pedidoInfoMap guarda a observação do pedido via obsDoPedido", () => {
   const fonte = fonteIndex();
-  temNoIndex(fonte, /const \{ normalizarObs, obsDaCotacao, obsDoPedido \} = require\("\.\/lib\/obs"\)/);
+  temNoIndex(fonte, /const \{ normalizarObs, obsDaCotacao, obsDoPedido \} = require\("\.\/(lib\/)?obs"\)/);
   temNoIndex(fonte, /const pedidoInfoMap = new Map\([^]*?observacao: obsDoPedido\(p\),\n\s*\}\];\n\s*\}\)\);/);
 });
 

@@ -3,7 +3,8 @@ const test = require("node:test");
 const assert = require("node:assert");
 const { destinosDoPedido } = require("../lib/destinos");
 
-const fonteIndex = () => require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "index.js"), "utf8");
+// a montagem dos cards fica em lib/montarHistorico.js (extraída do buscarHistorico): lê os dois
+const fonteIndex = () => ["index.js", "lib/montarHistorico.js"].map((f) => require("node:fs").readFileSync(require("node:path").join(__dirname, "..", f), "utf8")).join("\n");
 // Asserts sem despejar o fonte do index.js na saída em caso de falha.
 const temNoIndex = (fonte, re) => assert.ok(re.test(fonte), "padrão não encontrado em index.js: " + re.source);
 const naoTemNoIndex = (fonte, re) => assert.ok(!re.test(fonte), "padrão indevido em index.js: " + re.source);
@@ -53,7 +54,7 @@ test("destinosDoPedido: apara os textos e ignora vazios no meio", () => {
 });
 
 test("index.js importa lib/destinos", () => {
-  temNoIndex(fonteIndex(), /const \{ destinosDoPedido \} = require\("\.\/lib\/destinos"\)/);
+  temNoIndex(fonteIndex(), /const \{ destinosDoPedido \} = require\("\.\/(lib\/)?destinos"\)/);
 });
 
 test("index.js: destinos agrupados por item do pedido a partir de destinoPorItemPedido", () => {
