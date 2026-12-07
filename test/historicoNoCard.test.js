@@ -7,6 +7,8 @@ const h = require("../lib/historicoNoCard");
 const { validarIdApp } = require("../lib/vinculoGsb");
 const { ROTAS_ESSENCIAIS, descreverRota } = require("../lib/rotasEssenciais");
 const fonte = fs.readFileSync(path.join(__dirname, "..", "index.js"), "utf8");
+// a montagem dos cards do buscarHistorico foi extraída (mesmo texto) para lib/montarHistorico.js
+const fonteMontagem = fs.readFileSync(path.join(__dirname, "..", "lib", "montarHistorico.js"), "utf8");
 
 function card(id, extra = {}) {
   return {
@@ -193,7 +195,7 @@ test("rota GET /gsb/historico-vinculos: no index.js, em ROTAS_ESSENCIAIS, com se
   assert.match(trecho, /return json\(res, 400/);
   assert.doesNotMatch(trecho, /Somente admin/);
   assert.match(fonte, /invalidar\.push\(CACHE_HIST_VINCULOS\)/);
-  assert.match(fonte, /notasPedido: pedInfo && pedInfo\.notas\.length/);
+  assert.match(fonteMontagem, /notasPedido: pedInfo && pedInfo\.notas\.length/);
 });
 
 // ── Itens "Pendente" no Histórico (buscarHistorico usa itemEntraNoHistorico/grupoSemCotacaoNemPedido) ──
@@ -217,9 +219,10 @@ test("grupo sem cotação nem pedido: Pendente → aberto; todos aprovados → a
 });
 
 test("buscarHistorico usa o filtro/grupo do módulo (Pendente não é mais descartado)", () => {
-  const ini = fonte.indexOf("async function buscarHistorico");
+  assert.match(fonte, /async function buscarHistorico[^]*?return montarHistorico\(/);
+  const ini = fonteMontagem.indexOf("function montarHistorico");
   assert.ok(ini > 0);
-  const trecho = fonte.slice(ini, ini + 60000);
+  const trecho = fonteMontagem.slice(ini, ini + 60000);
   assert.match(trecho, /historicoNoCard\.itemEntraNoHistorico\(it\.status, cot \|\| ped\)/);
   assert.match(trecho, /return historicoNoCard\.grupoSemCotacaoNemPedido\(itensDaSolic\)/);
   assert.doesNotMatch(trecho, /!aprovado && !aguardando && !cot && !ped/);

@@ -74,8 +74,8 @@ test("inclui setorNome nos três tipos de card sem mexer no resto", () => {
 
 test("index.js usa o resolvedor nos três cards do buscarHistorico", () => {
   // checagem estática: index.js sobe o servidor ao ser importado, então não dá pra chamar buscarHistorico aqui
-  const fonte = require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "index.js"), "utf8");
-  assert.match(fonte, /criarResolvedorSetor\(CACHE\.setores\)/);
+  const fonte = ["index.js", "lib/montarHistorico.js"].map((f) => require("node:fs").readFileSync(require("node:path").join(__dirname, "..", f), "utf8")).join("\n"); // montagem em lib/montarHistorico.js
+  assert.match(fonte, /criarResolvedorSetor\((CACHE|cad)\.setores\)/);
   assert.match(fonte, /\}, h\.idSetor, nomeDoSetor\)\);/);
   assert.match(fonte, /\}, p\.idSetor, nomeDoSetor\);/);
   assert.match(fonte, /\}, c\.idSetor, nomeDoSetor\);/);

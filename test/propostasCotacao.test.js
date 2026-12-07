@@ -117,7 +117,7 @@ test("sem idCotacaoFornecedor (dado antigo): ainda separa as propostas do mesmo 
 const temNoIndex = (fonte, re) => assert.ok(re.test(fonte), "padrão não encontrado em index.js: " + re.source);
 
 test("index.js: cada proposta de propostasCotacao leva idCotacaoFornecedor", () => {
-  const fonte = fs.readFileSync(path.join(__dirname, "..", "index.js"), "utf8");
+  const fonte = fs.readFileSync(path.join(__dirname, "..", "lib", "montarHistorico.js"), "utf8"); // extraído do index.js
   temNoIndex(fonte, /const proposta = \{\s*idCotacaoFornecedor: cp\.idCotacaoFornecedor,[\s\S]{0,400}?marcaObservacao:[^\n]*\n\s*\};\s*const lista = \(itemCotacaoTodasPropostas\.get\(key\)/);
   temNoIndex(fonte, /propostasCotacao: itemCotacaoTodasPropostas\.get\(`\$\{c\.idCotacao\}_\$\{it\.idProduto\}`\) \|\| \[\]/);
 });

@@ -90,6 +90,11 @@ lista **no mesmo commit**. Rota nova importante: acrescente nos dois.
 - Histórico: período padrão (`periodoEhPadrao`, ±1 dia) sai do `HIST_CACHE`; períodos customizados
   ficam 5 min em cache (6 entradas); `marcarDuplicatas(aplicarEscopo(…))` memoizado por versão + escopo.
   Decisões de duplicidade e vínculos do app continuam aplicados a cada resposta.
+- Montagem dos cards do Histórico: `lib/montarHistorico.js` (extraída do `buscarHistorico`, que só carrega as tabelas).
+- `GET /gsb/detalhe-pedido` (Pagamentos → Ver pedido/cotação): `lib/detalhePedido.js`. Primeiro o RPC por id
+  `app_gsb_detalhe_pedido` do gsb-dw (`sql/`, ver `sql/LEIA-ME.md`) + `montarHistorico`; reserva = janela de datas
+  de antes. RPC ausente memorizado 5 min; resposta 45 s em cache; `tiposcobrancas` 6 h (`TIPOS_COBRANCA`).
+  O fechamento da cadeia da SQL tem espelho em JS (`fecharCadeiaPorPedido`): mude os dois juntos.
 
 ## Histórico GSB no card vinculado (`GET /gsb/historico-vinculos?ids=101,102&filial=HGO`)
 - Lógica pura em `lib/historicoNoCard.js` (testada em `test/historicoNoCard.test.js`): casa o pedido do app com

@@ -5,21 +5,21 @@ const crypto = require("crypto");
 const zlib   = require("zlib");
 const { sbGetAll, sbGetAllIn } = require("./lib/sbGetAll");
 const { buscarCabecalhosSolicitacoes, montarSolicitacoes, chaveCacheSolicitacoes } = require("./lib/solicitacoes");
-const { criarResolvedorSetor, incluirSetorNome } = require("./lib/setores");
-const { normalizarObs, obsDaCotacao, obsDoPedido } = require("./lib/obs");
-const { destinosDoPedido } = require("./lib/destinos");
-const { completarCadeia, cruzaSemente } = require("./lib/historicoCadeia");
+const { completarCadeia } = require("./lib/historicoCadeia");
 const { marcarDuplicatas } = require("./lib/duplicatas");
 const decisoesDup = require("./lib/decisoesDuplicidade");
 const vinculoGsb = require("./lib/vinculoGsb");
 const estoque = require("./lib/estoque");
 const gruposEstoque = require("./lib/gruposEstoque");
-const { idsCobrancaCartao, pagamentoCartaoAberto, grupoPedidoEntregue } = require("./lib/cobrancaCartao");
+const { idsCobrancaCartao } = require("./lib/cobrancaCartao");
 const { enviarJson } = require("./lib/resposta");
 const { criarCacheTtl } = require("./lib/cacheTtl");
 const { criarCacheSessao } = require("./lib/cacheSessao");
 const { periodoEhPadrao } = require("./lib/periodoHistorico");
 const historicoNoCard = require("./lib/historicoNoCard");
+const { parseValorBR } = require("./lib/valores");
+const { montarHistorico } = require("./lib/montarHistorico");
+const detalhePedido = require("./lib/detalhePedido");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -285,33 +285,7 @@ function somarDias(d, dias) {
   novo.setDate(novo.getDate() + dias);
   return novo;
 }
-// Converte qualquer valor pra string minúscula com segurança — o GSB às vezes devolve um campo de
-// status como algo que não é string (número, objeto), e (x||"").toLowerCase() quebra nesses casos
-function strLower(v) {
-  if (typeof v === "string") return v.toLowerCase();
-  if (v == null) return "";
-  try { return String(v).toLowerCase(); } catch { return ""; }
-}
-// Converte valor monetário no formato brasileiro ("1.234,56") para número, sem quebrar com milhar
-function parseValorBR(v) {
-  if (v == null) return 0;
-  const s = String(v).trim();
-  if (!s) return 0;
-  let normalizado;
-  if (s.includes(",")) {
-    // formato BR: ponto = milhar, vírgula = decimal (ex: "1.234,56")
-    normalizado = s.replace(/\./g, "").replace(",", ".");
-  } else if (s.includes(".")) {
-    // sem vírgula nenhuma: o GSB às vezes manda esse campo em formato americano
-    // (ex: "101790.52"), com o ponto já sendo o separador decimal — não remover
-    const partes = s.split(".");
-    normalizado = (partes.length === 2 && partes[1].length <= 2) ? s : s.replace(/\./g, "");
-  } else {
-    normalizado = s;
-  }
-  const n = Number(normalizado);
-  return isNaN(n) ? 0 : n;
-}
+// strLower / parseValorBR: lib/valores.js
 
 // ── CACHE "QUENTE" DOS CADASTROS ──────────────────────────
 // Carrega uma vez no início e atualiza em segundo plano — as buscas do usuário
@@ -416,7 +390,7 @@ async function buscarHistorico(dataInicio, dataFim) {
   const dataInicioPg = formatarDataGSB(somarDias(parseDataGSB(dataInicio), -365));
   const dataFimPg = formatarDataGSB(somarDias(parseDataGSB(dataFim), 60));
 
-  let [headers, itens, cotacoes, cotacoesListas, pedidos, pedidosItens, cotacoesFornecedores, cotacoesProdutos, pagamentos, notasComprasItens, pedidosDestinacoes] = await Promise.all([
+  const [headers, itens, cotacoes, cotacoesListas, pedidos, pedidosItens, cotacoesFornecedores, cotacoesProdutos, pagamentos, notasComprasItens, pedidosDestinacoes] = await Promise.all([
     gsbGetSeguro(lerTabela("solicitacoescompras", dataInicio, dataFim), "solicitacoescompras"),
     gsbGetSeguro(lerTabela("solicitacoescomprasitens", dataInicio, dataFim), "solicitacoescomprasitens"),
     gsbGetSeguro(lerTabela("cotacoes", dataInicio, dataFim), "cotacoes"),
@@ -432,12 +406,9 @@ async function buscarHistorico(dataInicio, dataFim) {
   // listas sem filtro de data (cadastros) já vêm prontas do cache compartilhado, atualizado a cada 6h —
   // evita rebuscar tudo isso do zero a cada detalhe/histórico consultado
   // tipos de cobrança cujo título é de cartão de crédito (etapa "Aguardando cartão de crédito")
-  const tiposCobranca = await gsbGetSeguro(gsbGet("tiposcobrancas"), "tiposcobrancas");
+  // (cache de 6 h — TIPOS_COBRANCA; falha → último valor bom ou [])
+  const tiposCobranca = await TIPOS_COBRANCA.obter();
   const cobrancaCartao = idsCobrancaCartao(tiposCobranca);
-  const funcionarios = CACHE.funcionarios;
-  const filiais = CACHE.filiaisTodas;
-  const unidadesFaturamentos = CACHE.unidadesFaturamentos;
-  const fichas = CACHE.fichas;
 
   // Um pedido/cotação do período pode apontar pra solicitação/cotação bem mais antiga (e uma
   // solicitação do período pode ter virado pedido depois). Fecha a cadeia pelos vínculos de id
@@ -457,524 +428,56 @@ async function buscarHistorico(dataInicio, dataFim) {
     faixaPagamentosLida: { ini: dataInicioPg, fim: dataFimPg },
     log: (m) => console.log(m),
   });
-  ({
-    solicitacoescompras: headers, solicitacoescomprasitens: itens, cotacoes, cotacoeslistas: cotacoesListas,
-    cotacoesfornecedores: cotacoesFornecedores, cotacoesprodutos: cotacoesProdutos, pedidoscompras: pedidos,
-    pedidoscomprasitens: pedidosItens, pedidoscomprasdestinacoes: pedidosDestinacoes,
-    pagamentos, notascomprasitens: notasComprasItens,
-  } = cadeia.dados);
-  const semente = cadeia.semente;
-
-  const funcMap = new Map((funcionarios || []).map((f) => [String(f.idFuncionario), f.nome]));
-  const filialMap = new Map((filiais || []).map((f) => [String(f.idFilial), f.siglaFilial]));
-  // idSetor -> nomeSetor (setor de consumo), pro filtro "Setor de consumo" do Histórico
-  const nomeDoSetor = criarResolvedorSetor(CACHE.setores);
-  const produtoMap = new Map(CACHE.produtos.map((p) => [String(p.idProduto), p]));
-  const cotacaoStatusMap = new Map((cotacoes || []).map((c) => [String(c.idCotacao), c.status]));
-  const cotacaoInfoMap = new Map((cotacoes || []).map((c) => [String(c.idCotacao), {
-    numero: c.numeroCotacao,
-    data: c.dataCotacao,
-    cotador: funcMap.get(String(c.idFuncionarioCotador)) || null,
-    responsavel: funcMap.get(String(c.idFuncionarioResponsavel)) || null,
-    observacao: obsDaCotacao(c),
-  }]));
-  const pedidoStatusMap = new Map((pedidos || []).map((p) => [String(p.idPedidoCompra), p.statusPedido]));
-
-  // ── Destino de cada item de pedido: local de estoque, imobilizado (máquina) ou área/ano agrícola ──
-  const locaisEstoqueMap = new Map(CACHE.locaisEstoque.map((l) => [String(l.idLocalEstoque), l.siglaLocal || l.local || null]));
-  const imobilizadosMap = new Map(CACHE.imobilizados.map((im) => [String(im.idImobilizado), im]));
-  const subareasMap = new Map(CACHE.subareas.map((sa) => [String(sa.idSubArea), sa]));
-  const areasMap = new Map(CACHE.areas.map((a) => [String(a.idArea), a.area || null]));
-  const anosMap = new Map(CACHE.anos.map((an) => [String(an.idAno), an]));
-
-  function textoDestino(dest) {
-    if (!dest) return null;
-    if (dest.idLocalEstoque) {
-      const sigla = locaisEstoqueMap.get(String(dest.idLocalEstoque));
-      return sigla ? `📦 ${sigla}` : `📦 Local ${dest.idLocalEstoque}`;
-    }
-    if (dest.idImobilizado) {
-      const im = imobilizadosMap.get(String(dest.idImobilizado));
-      if (!im) return `🚜 Imobilizado ${dest.idImobilizado}`;
-      const nome = [im.marca, im.modelo].filter(Boolean).join(" ");
-      return `🚜 ${im.numeroImobilizado ?? dest.idImobilizado}${nome ? " — " + nome : ""}`;
-    }
-    if (dest.idAno) {
-      const an = anosMap.get(String(dest.idAno));
-      const sa = an ? subareasMap.get(String(an.idSubArea)) : null;
-      const areaNome = sa ? areasMap.get(String(sa.idArea)) : null;
-      const partes = [areaNome, sa ? sa.subArea : null].filter(Boolean).join("-");
-      const anoTxt = an ? an.ano : null;
-      const label = [partes, anoTxt].filter(Boolean).join(" / ");
-      return `🌱 ${label || "Área " + dest.idAno}`;
-    }
-    return null;
-  }
-
-  // idPedidoCompraItem -> texto de destino (junta várias destinações do mesmo item, se houver)
-  const destinoPorItemPedido = new Map();
-  (pedidosDestinacoes || []).forEach((d) => {
-    const texto = textoDestino(d);
-    if (!texto) return;
-    const chave = String(d.idPedidoCompraItem);
-    const lista = destinoPorItemPedido.get(chave) || [];
-    lista.push(texto);
-    destinoPorItemPedido.set(chave, lista);
-  });
-  function destinoDoItemPedido(idPedidoCompraItem) {
-    if (!idPedidoCompraItem) return null;
-    const lista = destinoPorItemPedido.get(String(idPedidoCompraItem));
-    return lista && lista.length ? lista.join("; ") : null;
-  }
-
-  // idPedidoCompra -> [[destinos do item 1], [destinos do item 2], ...] (um elemento por idPedidoCompraItem)
-  const destinosPorItemDoPedido = new Map();
-  const itensPedidoVistos = new Set(); // cada idPedidoCompraItem conta uma vez
-  (pedidosItens || []).forEach((pi) => {
-    const idItem = String(pi.idPedidoCompraItem);
-    if (itensPedidoVistos.has(idItem)) return;
-    itensPedidoVistos.add(idItem);
-    const chave = String(pi.idPedidoCompra);
-    const lista = destinosPorItemDoPedido.get(chave) || [];
-    lista.push(destinoPorItemPedido.get(String(pi.idPedidoCompraItem)) || []);
-    destinosPorItemDoPedido.set(chave, lista);
-  });
-  // "📦 A, 🌱 B": destinos distintos do pedido, do mais frequente (em nº de itens) ao menos frequente.
-  function destinosTextoDoPedido(idPedidoCompra) {
-    return destinosDoPedido(destinosPorItemDoPedido.get(String(idPedidoCompra)) || []);
-  }
-
-  // idUnidadeFaturamento -> idFicha (fornecedor)
-  const unidadeFaturamentoParaFicha = new Map((unidadesFaturamentos || []).map((u) => [String(u.idUnidadeFaturamento), u.idFicha]));
-  const fichaNomeMap = new Map((fichas || []).map((f) => [String(f.idFicha), f.razao]));
-
-  // idCotacaoFornecedor -> {idCotacao, idFicha}
-  const cotacaoFornecedorMap = new Map((cotacoesFornecedores || []).map((cf) => [String(cf.idCotacaoFornecedor), { idCotacao: cf.idCotacao, idFicha: cf.idFicha, observacao: cf.observacao || null }]));
-  // "{idCotacao}_{idProduto}" -> {valorUnitario, valorTotal, idFicha} do item aprovado (fornecedor vencedor)
-  const itemCotacaoPreco = new Map();
-  // "{idCotacao}_{idProduto}" -> [{idCotacaoFornecedor, idFicha, fornecedor, valorUnitario, valorTotal, aprovado, observacao, marcaObservacao}]
-  // — todas as propostas (vencedoras e não vencedoras). Um fornecedor pode ter 2+ propostas (marcas): o front separa por idCotacaoFornecedor.
-  const itemCotacaoTodasPropostas = new Map();
-  (cotacoesProdutos || []).forEach((cp) => {
-    const cf = cotacaoFornecedorMap.get(String(cp.idCotacaoFornecedor));
-    if (!cf) return;
-    const key = `${cf.idCotacao}_${cp.idProduto}`;
-    const aprovado = strLower(cp.statusAprovado).startsWith("aprovad");
-    const proposta = {
-      idCotacaoFornecedor: cp.idCotacaoFornecedor,
-      idFicha: cf.idFicha,
-      fornecedor: fichaNomeMap.get(String(cf.idFicha)) || null,
-      valorUnitario: cp.valorUnitario,
-      valorTotal: cp.valorProduto,
-      aprovado,
-      observacao: cf.observacao || null,
-      marcaObservacao: cp.marcaObservacao || null,
-    };
-    const lista = (itemCotacaoTodasPropostas.get(key) || []);
-    lista.push(proposta);
-    itemCotacaoTodasPropostas.set(key, lista);
-    if (aprovado) {
-      itemCotacaoPreco.set(key, { valorUnitario: cp.valorUnitario, valorTotal: cp.valorProduto, idFicha: cf.idFicha });
-    }
-  });
-  // idFicha do fornecedor do pedido (via unidade de faturamento) ou null
-  function idFichaDoPedido(p) {
-    if (!p.idUnidadeFaturamento) return null;
-    return unidadeFaturamentoParaFicha.get(String(p.idUnidadeFaturamento)) || null;
-  }
-  function fornecedorDoPedido(p) {
-    const idFicha = idFichaDoPedido(p);
-    return idFicha ? fichaNomeMap.get(String(idFicha)) || null : null;
-  }
-
-  // idPedidoCompra -> {pago, valorAberto, valorTotal, temRegistro}
-  // idPedidoCompraItem -> idPedidoCompra (pra resolver pagamento vinculado só pela nota fiscal)
-  const pedidoCompraItemParaPedido = new Map((pedidosItens || []).map((pi) => [String(pi.idPedidoCompraItem), pi.idPedidoCompra]));
-  // idNotaCompra -> Set de idPedidoCompra cobertos por essa nota (via itens da nota)
-  const notaParaPedidos = new Map();
-  (notasComprasItens || []).forEach((ni) => {
-    if (!ni.idPedidoCompraItem) return;
-    const idPedido = pedidoCompraItemParaPedido.get(String(ni.idPedidoCompraItem));
-    if (!idPedido) return;
-    const chave = String(ni.idNotaCompra);
-    const lista = notaParaPedidos.get(chave) || new Set();
-    lista.add(String(idPedido));
-    notaParaPedidos.set(chave, lista);
-  });
-  // idPedidoCompra -> [{ numero, data }] das notas fiscais (só campos que existirem na linha)
-  const notasDoPedidoMap = historicoNoCard.notasPorPedido(notasComprasItens, pedidoCompraItemParaPedido);
-
-  const pagamentoPorPedido = new Map();
-  (pagamentos || []).forEach((pg) => {
-    // um pagamento pode estar vinculado direto ao pedido, ou só à nota fiscal de compra
-    // (que por sua vez está vinculada ao pedido através dos itens dela)
-    const pedidosAtingidos = new Set();
-    if (pg.idPedidoCompra) pedidosAtingidos.add(String(pg.idPedidoCompra));
-    if (pg.idNotaCompra) {
-      const viaNota = notaParaPedidos.get(String(pg.idNotaCompra));
-      if (viaNota) viaNota.forEach((idPed) => pedidosAtingidos.add(idPed));
-    }
-    pedidosAtingidos.forEach((chave) => {
-      const atual = pagamentoPorPedido.get(chave) || { valorAberto: 0, valorTotal: 0, temRegistro: false, cartaoAberto: false };
-      if (pagamentoCartaoAberto(parseValorBR(pg.valorAberto), pg.idTipoCobranca, cobrancaCartao)) atual.cartaoAberto = true;
-      atual.valorAberto += parseValorBR(pg.valorAberto);
-      atual.valorTotal += parseValorBR(pg.valor);
-      atual.temRegistro = true;
-      pagamentoPorPedido.set(chave, atual);
-    });
-  });
-  function statusPagamentoDoPedido(idPedidoCompra) {
-    const info = pagamentoPorPedido.get(String(idPedidoCompra));
-    if (!info || !info.temRegistro) return { pago: false, valorAberto: null, valorTotal: null, cartao: false };
-    return { pago: info.valorAberto <= 0.01, valorAberto: info.valorAberto, valorTotal: info.valorTotal, cartao: info.cartaoAberto };
-  }
-
-  const pedidoInfoMap = new Map((pedidos || []).map((p) => {
-    const statusPg = statusPagamentoDoPedido(p.idPedidoCompra);
-    return [String(p.idPedidoCompra), {
-      numero: p.numeroPedido,
-      data: p.dataPedido,
-      comprador: funcMap.get(String(p.idFuncionarioComprador)) || null,
-      responsavel: funcMap.get(String(p.idFuncionarioResponsavel)) || null,
-      fornecedor: fornecedorDoPedido(p),
-      idFicha: idFichaDoPedido(p),
-      pagamentoPago: statusPg.pago,
-      pagamentoValorAberto: statusPg.valorAberto,
-      notas: notasDoPedidoMap.get(String(p.idPedidoCompra)) || [],
-      destinos: destinosTextoDoPedido(p.idPedidoCompra),
-      observacao: obsDoPedido(p),
-    }];
-  }));
-  const clParaCotacao = new Map((cotacoesListas || []).map((cl) => [String(cl.idCotacaoLista), cl.idCotacao]));
-
-  // idSolicitacaoCompraItem -> {idCotacao, status}
-  const itemParaCotacao = new Map();
-  (cotacoesListas || []).forEach((cl) => {
-    if (!cl.idSolicitacaoCompraItem) return;
-    itemParaCotacao.set(String(cl.idSolicitacaoCompraItem), {
-      idCotacao: cl.idCotacao,
-      idCotacaoLista: cl.idCotacaoLista,
-      status: cotacaoStatusMap.get(String(cl.idCotacao)) || null,
-    });
-  });
-
-  // idSolicitacaoCompraItem -> {idPedidoCompra, status, valorUnitario, valorTotal, quantidadePedida, quantidadeEntregue}
-  const itemParaPedido = new Map();
-  (pedidosItens || []).forEach((pi) => {
-    if (!pi.idSolicitacaoCompraItem) return;
-    itemParaPedido.set(String(pi.idSolicitacaoCompraItem), {
-      idPedidoCompra: pi.idPedidoCompra,
-      idPedidoCompraItem: pi.idPedidoCompraItem,
-      status: pedidoStatusMap.get(String(pi.idPedidoCompra)) || null,
-      valorUnitario: pi.valorUnitario,
-      valorTotal: pi.valorProduto,
-      quantidadePedida: pi.quantidade,
-      quantidadeEntregue: pi.quantidadeEntregue,
-    });
-  });
-
-  const itensPorSolic = {};
-  // item formatado do card -> {item da solicitação, lista de cotação, item de pedido} (pra checar a semente)
-  const idsDoItemFormatado = new Map();
-  (itens || []).forEach((it) => {
-    const aprovado = historicoNoCard.statusAprovado(it.status);
-    const cot = itemParaCotacao.get(String(it.idSolicitacaoCompraItem)) || null;
-    const ped = itemParaPedido.get(String(it.idSolicitacaoCompraItem)) || null;
-    // só ignora o item se ele realmente não tem status relevante NEM progrediu pra cotação/pedido —
-    // um texto de status diferente do esperado não pode fazer um pedido já existente sumir do app.
-    // "Pendente" conta como aguardando aprovação (vai para o grupo "aberto").
-    if (!historicoNoCard.itemEntraNoHistorico(it.status, cot || ped)) return;
-    const prod = produtoMap.get(String(it.idProduto));
-    const precoCot = cot ? itemCotacaoPreco.get(`${cot.idCotacao}_${it.idProduto}`) : null;
-    const propostasCot = cot ? (itemCotacaoTodasPropostas.get(`${cot.idCotacao}_${it.idProduto}`) || []) : [];
-    const lista = (itensPorSolic[it.idSolicitacaoCompra] = itensPorSolic[it.idSolicitacaoCompra] || []);
-    const itemFormatado = {
-      produto: (prod && prod.nome) || it.descricaoProduto,
-      idProduto: it.idProduto != null ? it.idProduto : null,
-      unidade: (prod && prod.unidade) || "",
-      quantidade: aprovado ? (it.quantidadeAprovada || it.quantidade) : it.quantidade,
-      status: it.status,
-      idCotacao: cot ? cot.idCotacao : null,
-      cotacaoStatus: cot ? cot.status : null,
-      cotacaoValorUnitario: precoCot ? precoCot.valorUnitario : null,
-      cotacaoValorTotal: precoCot ? precoCot.valorTotal : null,
-      cotacaoIdFicha: precoCot ? precoCot.idFicha : null,
-      propostasCotacao: propostasCot,
-      idPedidoCompra: ped ? ped.idPedidoCompra : null,
-      pedidoStatus: ped ? ped.status : null,
-      valorUnitario: ped ? ped.valorUnitario : null,
-      valorTotal: ped ? ped.valorTotal : null,
-      pedidoQuantidadePedida: ped ? ped.quantidadePedida : null,
-      pedidoQuantidadeEntregue: ped ? ped.quantidadeEntregue : null,
-      destino: ped ? destinoDoItemPedido(ped.idPedidoCompraItem) : null,
-    };
-    idsDoItemFormatado.set(itemFormatado, {
-      idSolicitacaoCompraItem: it.idSolicitacaoCompraItem,
-      idCotacaoLista: cot ? cot.idCotacaoLista : null,
-      idPedidoCompraItem: ped ? ped.idPedidoCompraItem : null,
-    });
-    lista.push(itemFormatado);
-  });
-
-  function classificar(itensDaSolic) {
-    const itensAprovados = itensDaSolic.filter((it) => strLower(it.pedidoStatus).startsWith("aprovad"));
-    if (itensAprovados.length) {
-      const todosEntregues = itensAprovados.every((it) => {
-        const pedida = Number(it.pedidoQuantidadePedida || 0);
-        const entregue = Number(it.pedidoQuantidadeEntregue || 0);
-        return pedida > 0 && entregue >= pedida;
-      });
-      if (!todosEntregues) return "pedido_aprovado_aberto";
-      const idPedido = itensAprovados.map((it) => it.idPedidoCompra).find(Boolean);
-      const statusPg = statusPagamentoDoPedido(idPedido);
-      return grupoPedidoEntregue(statusPg);
-    }
-    const temPedido = itensDaSolic.some((it) => it.idPedidoCompra);
-    if (temPedido) return "pedido_aberto";
-    const temCotacaoAprovada = itensDaSolic.some((it) => strLower(it.cotacaoStatus).startsWith("aprovad"));
-    if (temCotacaoAprovada) return "cotacao_aprovada";
-    const temCotacao = itensDaSolic.some((it) => it.idCotacao);
-    if (temCotacao) return "em_cotacao";
-    // sem cotação nem pedido ainda: separa quem já foi aprovado de quem ainda aguarda aprovação
-    return historicoNoCard.grupoSemCotacaoNemPedido(itensDaSolic);
-  }
-  function corDoGrupo(grupo) {
-    if (["pedido_aprovado_concluido", "pedido_aprovado_aberto", "cotacao_aprovada", "aprovada_sem_cotacao"].includes(grupo)) return "verde";
-    return "amarelo";
-  }
-
-  const listaSolicitacoes = [];
-  (headers || []).forEach((h) => {
-    const itensDaSolic = itensPorSolic[h.idSolicitacaoCompra];
-    if (!itensDaSolic) return;
-
-    // Uma mesma solicitação pode virar mais de um pedido (itens aprovados para fornecedores
-    // diferentes). Agrupa os itens pelo pedido a que pertencem, pra cada pedido virar seu
-    // próprio card — sem sumir com nenhum deles.
-    const porPedido = {};
-    itensDaSolic.forEach((it) => {
-      const chave = it.idPedidoCompra ? `p${it.idPedidoCompra}` : "__sem_pedido__";
-      (porPedido[chave] = porPedido[chave] || []).push(it);
-    });
-
-    Object.entries(porPedido).forEach(([chave, itensGrupo]) => {
-      const grupo = classificar(itensGrupo);
-      const idCotacaoAchado = itensGrupo.map((it) => it.idCotacao).find(Boolean) || null;
-      const idPedidoAchado = chave === "__sem_pedido__" ? null : chave.slice(1);
-      // só entra se alguma etapa do card veio na busca do período (semente)
-      const idsItens = itensGrupo.map((it) => idsDoItemFormatado.get(it) || {});
-      if (!cruzaSemente(semente, {
-        solicitacoes: [h.idSolicitacaoCompra],
-        itensSolicitacao: idsItens.map((x) => x.idSolicitacaoCompraItem),
-        cotacoes: itensGrupo.map((it) => it.idCotacao),
-        cotacoesListas: idsItens.map((x) => x.idCotacaoLista),
-        pedidos: [idPedidoAchado],
-        pedidosItens: idsItens.map((x) => x.idPedidoCompraItem),
-      })) return;
-      const cotInfo = idCotacaoAchado ? cotacaoInfoMap.get(String(idCotacaoAchado)) : null;
-      const pedInfo = idPedidoAchado ? pedidoInfoMap.get(String(idPedidoAchado)) : null;
-      const idFichaCotacao = itensGrupo.map((it) => it.cotacaoIdFicha).find(Boolean) || null;
-      let corSolic = corDoGrupo(grupo);
-      if (grupo === "pedido_aprovado_aberto" && pedInfo && pedInfo.pagamentoPago) corSolic = "vermelho";
-      listaSolicitacoes.push(incluirSetorNome({
-        idSolicitacaoCompra: idPedidoAchado ? `${h.idSolicitacaoCompra}-p${idPedidoAchado}` : h.idSolicitacaoCompra,
-        numeroSolicitacao: h.numeroSolicitacao,
-        dataSolicitacao: h.dataSolicitacao,
-        solicitante: funcMap.get(String(h.idSolicitante)) || `Func. ${h.idSolicitante}`,
-        filialSigla: filialMap.get(String(h.idFilial)) || null,
-        itens: itensGrupo,
-        grupo,
-        cor: corSolic,
-        numeroCotacao: cotInfo ? cotInfo.numero : null,
-        dataCotacao: cotInfo ? cotInfo.data : null,
-        cotador: cotInfo ? cotInfo.cotador : null,
-        responsavelCotacao: cotInfo ? cotInfo.responsavel : null,
-        idFichaCotacao,
-        fornecedorCotacao: idFichaCotacao ? fichaNomeMap.get(String(idFichaCotacao)) || null : null,
-        numeroPedido: pedInfo ? pedInfo.numero : null,
-        dataPedido: pedInfo ? pedInfo.data : null,
-        compradorPedido: pedInfo ? pedInfo.comprador : null,
-        responsavelPedido: pedInfo ? pedInfo.responsavel : null,
-        fornecedorPedido: pedInfo ? pedInfo.fornecedor : null,
-        idFichaPedido: pedInfo ? pedInfo.idFicha : null,
-        pagamentoPago: pedInfo ? pedInfo.pagamentoPago : null,
-        pagamentoValorAberto: pedInfo ? pedInfo.pagamentoValorAberto : null,
-        notasPedido: pedInfo && pedInfo.notas.length ? pedInfo.notas : null,
-        destinosPedido: pedInfo ? pedInfo.destinos : null,
-        avulso: false,
-        obs: normalizarObs(h.obs),
-        obsCotacao: cotInfo ? cotInfo.observacao : null,
-        obsPedido: pedInfo ? pedInfo.observacao : null,
-      }, h.idSetor, nomeDoSetor));
-    });
-  });
-
-  // ── Pedidos lançados direto no GSB, sem passar por solicitação/cotação ──
-  const itensPorPedido = {};
-  (pedidosItens || []).forEach((pi) => {
-    (itensPorPedido[pi.idPedidoCompra] = itensPorPedido[pi.idPedidoCompra] || []).push(pi);
-  });
-
-  const pedidosAvulsos = (pedidos || [])
-    .filter((p) => {
-      const itensDoPedido = itensPorPedido[p.idPedidoCompra] || [];
-      return itensDoPedido.length > 0 && itensDoPedido.every((pi) => !pi.idSolicitacaoCompraItem);
-    })
-    .filter((p) => {
-      const itensDoPedido = itensPorPedido[p.idPedidoCompra];
-      return cruzaSemente(semente, {
-        pedidos: [p.idPedidoCompra],
-        pedidosItens: itensDoPedido.map((pi) => pi.idPedidoCompraItem),
-        cotacoes: [p.idCotacao].concat(itensDoPedido.map((pi) => pi.idCotacaoLista && clParaCotacao.get(String(pi.idCotacaoLista)))),
-        cotacoesListas: itensDoPedido.map((pi) => pi.idCotacaoLista),
-      });
-    })
-    .map((p) => {
-      const itensDoPedido = itensPorPedido[p.idPedidoCompra];
-      const itensFormatados = itensDoPedido.map((pi) => {
-        const prod = produtoMap.get(String(pi.idProduto));
-        return {
-          produto: (prod && prod.nome) || `Produto ${pi.idProduto}`,
-          idProduto: pi.idProduto != null ? pi.idProduto : null,
-          unidade: (prod && prod.unidade) || "",
-          quantidade: pi.quantidade,
-          valorUnitario: pi.valorUnitario,
-          valorTotal: pi.valorProduto,
-          quantidadeEntregue: pi.quantidadeEntregue,
-          destino: destinoDoItemPedido(pi.idPedidoCompraItem),
-        };
-      });
-      const statusAprovado = strLower(p.statusPedido).startsWith("aprovad");
-      const todosEntregues = statusAprovado && itensDoPedido.every((pi) => {
-        const pedida = Number(pi.quantidade || 0);
-        const entregue = Number(pi.quantidadeEntregue || 0);
-        return pedida > 0 && entregue >= pedida;
-      });
-      const statusPg = statusPagamentoDoPedido(p.idPedidoCompra);
-      let grupo;
-      if (!statusAprovado) grupo = "pedido_aberto";
-      else if (!todosEntregues) grupo = "pedido_aprovado_aberto";
-      else grupo = grupoPedidoEntregue(statusPg);
-      let corPedido;
-      if (grupo === "pedido_aberto" || grupo === "pedido_aguardando_pagamento" || grupo === "pedido_aguardando_cartao") corPedido = "amarelo";
-      else if (grupo === "pedido_aprovado_aberto") corPedido = statusPg.pago ? "vermelho" : "verde";
-      else corPedido = "verde";
-      // se algum item veio de uma cotação (mesmo sem solicitação), resgata os dados da cotação também
-      const idCotacaoOrigem = itensDoPedido.map((pi) => pi.idCotacaoLista && clParaCotacao.get(String(pi.idCotacaoLista))).find(Boolean) || null;
-      const cotInfo = idCotacaoOrigem ? cotacaoInfoMap.get(String(idCotacaoOrigem)) : null;
-      const idFichaCotacao = idCotacaoOrigem
-        ? (itensDoPedido.map((pi) => {
-            const preco = itemCotacaoPreco.get(`${idCotacaoOrigem}_${pi.idProduto}`);
-            return preco ? preco.idFicha : null;
-          }).find(Boolean) || null)
-        : null;
-      return incluirSetorNome({
-        idSolicitacaoCompra: `pedido-${p.idPedidoCompra}`,
-        numeroSolicitacao: null,
-        dataSolicitacao: null,
-        solicitante: null,
-        filialSigla: filialMap.get(String(p.idFilial)) || null,
-        itens: itensFormatados,
-        grupo,
-        cor: corPedido,
-        numeroCotacao: cotInfo ? cotInfo.numero : null,
-        dataCotacao: cotInfo ? cotInfo.data : null,
-        cotador: cotInfo ? cotInfo.cotador : null,
-        responsavelCotacao: cotInfo ? cotInfo.responsavel : null,
-        idFichaCotacao,
-        fornecedorCotacao: idFichaCotacao ? fichaNomeMap.get(String(idFichaCotacao)) || null : null,
-        numeroPedido: p.numeroPedido,
-        dataPedido: p.dataPedido,
-        compradorPedido: funcMap.get(String(p.idFuncionarioComprador)) || null,
-        responsavelPedido: funcMap.get(String(p.idFuncionarioResponsavel)) || null,
-        fornecedorPedido: fornecedorDoPedido(p),
-        idFichaPedido: idFichaDoPedido(p),
-        pagamentoPago: statusPg.pago,
-        pagamentoValorAberto: statusPg.valorAberto,
-        destinosPedido: destinosTextoDoPedido(p.idPedidoCompra),
-        avulso: true,
-        obsPedido: obsDoPedido(p),
-      }, p.idSetor, nomeDoSetor);
-    });
-
-  // ── Cotações criadas direto no GSB, sem vir de uma solicitação ──
-  const itensPorCotacaoAvulsa = {};
-  (cotacoesListas || []).forEach((cl) => {
-    if (cl.idSolicitacaoCompraItem) return; // já tratado dentro da solicitação
-    const prod = produtoMap.get(String(cl.idProduto));
-    const lista = (itensPorCotacaoAvulsa[cl.idCotacao] = itensPorCotacaoAvulsa[cl.idCotacao] || []);
-    lista.push({
-      produto: (prod && prod.nome) || `Produto ${cl.idProduto}`,
-      unidade: (prod && prod.unidade) || "",
-      quantidade: cl.quantidade,
-      idProduto: cl.idProduto,
-      idCotacaoLista: cl.idCotacaoLista,
-    });
-  });
-
-  // idCotacaoLista que já virou item de pedido avulso — evita duplicar o mesmo item em dois cards
-  const cotacaoListaJaVirouPedidoAvulso = new Set();
-  (pedidosItens || []).forEach((pi) => {
-    if (!pi.idSolicitacaoCompraItem && pi.idCotacaoLista) cotacaoListaJaVirouPedidoAvulso.add(String(pi.idCotacaoLista));
-  });
-
-  const cotacoesAvulsas = (cotacoes || [])
-    .map((c) => {
-      const itensBrutos = itensPorCotacaoAvulsa[c.idCotacao] || [];
-      const itensRestantes = itensBrutos.filter((it) => !cotacaoListaJaVirouPedidoAvulso.has(String(it.idCotacaoLista)));
-      return { c, itensRestantes };
-    })
-    .filter(({ itensRestantes }) => itensRestantes.length > 0)
-    .filter(({ c, itensRestantes }) => cruzaSemente(semente, {
-      cotacoes: [c.idCotacao],
-      cotacoesListas: itensRestantes.map((it) => it.idCotacaoLista),
-    }))
-    .map(({ c, itensRestantes }) => {
-      const statusAprovado = strLower(c.status).startsWith("aprovad");
-      const itensComPreco = itensRestantes.map((it) => {
-        const preco = itemCotacaoPreco.get(`${c.idCotacao}_${it.idProduto}`);
-        return {
-          ...it,
-          cotacaoValorUnitario: preco ? preco.valorUnitario : null,
-          cotacaoValorTotal: preco ? preco.valorTotal : null,
-          cotacaoIdFicha: preco ? preco.idFicha : null,
-          propostasCotacao: itemCotacaoTodasPropostas.get(`${c.idCotacao}_${it.idProduto}`) || [],
-        };
-      });
-      const idFichaCotacao = itensComPreco.map((it) => it.cotacaoIdFicha).find(Boolean) || null;
-      return incluirSetorNome({
-        idSolicitacaoCompra: `cotacao-${c.idCotacao}`,
-        numeroSolicitacao: null,
-        dataSolicitacao: null,
-        solicitante: null,
-        filialSigla: filialMap.get(String(c.idFilial)) || null,
-        itens: itensComPreco,
-        grupo: statusAprovado ? "cotacao_aprovada" : "em_cotacao",
-        cor: statusAprovado ? "verde" : "amarelo",
-        numeroCotacao: c.numeroCotacao,
-        dataCotacao: c.dataCotacao,
-        cotador: funcMap.get(String(c.idFuncionarioCotador)) || null,
-        responsavelCotacao: funcMap.get(String(c.idFuncionarioResponsavel)) || null,
-        idFichaCotacao,
-        fornecedorCotacao: idFichaCotacao ? fichaNomeMap.get(String(idFichaCotacao)) || null : null,
-        numeroPedido: null,
-        dataPedido: null,
-        compradorPedido: null,
-        responsavelPedido: null,
-        avulso: true,
-        obsCotacao: obsDaCotacao(c),
-      }, c.idSetor, nomeDoSetor);
-    });
-
-  return listaSolicitacoes
-    .concat(pedidosAvulsos)
-    .concat(cotacoesAvulsas)
-    .sort((a, b) => {
-      const da = new Date(a.dataSolicitacao || a.dataCotacao || a.dataPedido || 0);
-      const db = new Date(b.dataSolicitacao || b.dataCotacao || b.dataPedido || 0);
-      return db - da;
-    });
+  // montagem dos cards: lib/montarHistorico (a mesma usada pela busca por id do detalhe do pedido)
+  return montarHistorico(cadeia.dados, { semente: cadeia.semente, cobrancaCartao, cadastros: CACHE });
 }
+
+// Tipos de cobrança (só para saber quais são de cartão): mudam raramente — 6 h em cache, em vez de
+// ir na API do GSB a cada histórico/detalhe. Falha ou vazio → último valor bom (ou []), nova tentativa em 5 min.
+const TIPOS_COBRANCA = detalhePedido.criarCacheTiposCobranca({
+  buscar: () => gsbGet("tiposcobrancas"),
+  log: (m) => console.warn("Aviso: " + m),
+});
+
+// ── DETALHE DE UM PEDIDO POR ID (Pagamentos → "Ver pedido" / "Ver cotação") ──
+// Busca direta no gsb-dw (RPC app_gsb_detalhe_pedido: só a cadeia do pedido, no formato do app_gsb_tabela);
+// o card sai do mesmo montarHistorico do Histórico. Reserva: a janela de datas de antes (lib/detalhePedido).
+function carregarTabelasPorPedido(id) {
+  return dwRpc("app_gsb_detalhe_pedido", { p_id_pedido: Number(id) }, 10000);
+}
+// Caminho antigo (reserva), igual ao de antes: janela data−90/+15 dias ou, sem data, os últimos 730 dias.
+function buscarDetalhePorJanela(dataRef) {
+  let dIni, dFim;
+  let dataValida = null;
+  if (dataRef) {
+    // já sabemos a data exata do pedido (veio da tela de Pagamentos) — busca só perto dela,
+    // bem mais rápido. Se a solicitação de origem for muito mais antiga, o buscarHistorico
+    // segue os vínculos de id (lib/historicoCadeia) e traz a cadeia completa sozinho.
+    const dataParte = dataRef.split(" ")[0].split("T")[0]; // remove hora, se vier junto (ex: "2026-09-02 00:00:00")
+    const d = new Date(dataParte + "T00:00:00");
+    if (!isNaN(d.getTime())) dataValida = d;
+  }
+  if (dataValida) {
+    dIni = formatarDataGSB(somarDias(dataValida, -90));
+    dFim = formatarDataGSB(somarDias(dataValida, 15));
+  } else {
+    const fim = new Date();
+    const inicio = new Date();
+    inicio.setDate(inicio.getDate() - 730);
+    dIni = formatarDataGSB(inicio);
+    dFim = formatarDataGSB(fim);
+  }
+  return buscarHistorico(dIni, dFim);
+}
+const DETALHE_PEDIDO = detalhePedido.criarDetalhePedido({
+  dwAtivo: DW_ATIVO,
+  rpcPorPedido: carregarTabelasPorPedido,
+  montar: (tabelas, opts) => montarHistorico(tabelas, { ...opts, cadastros: CACHE }),
+  tiposCobranca: () => TIPOS_COBRANCA.obter(),
+  buscarPorJanela: buscarDetalhePorJanela,
+  cache: criarCacheTtl({ ttlMs: 45 * 1000, max: 50 }), // os 2 botões (pedido/cotação) usam a mesma resposta
+  log: (m) => console.warn(m),
+});
 
 // ── PAGAMENTOS EM ABERTO (semana atual) ─────────────────────
 let PAGAMENTOS_CACHE = { data: [], atualizadoEm: null, atualizando: false };
@@ -1281,6 +784,7 @@ const servidor = http.createServer(async (req, res) => {
   // Caches curtos: limpos antes e depois (ao terminar a resposta) de qualquer gravação que os afete.
   const invalidar = [];
   if (req.method === "POST" && p === "/login") invalidar.push(SESSOES);
+  if (req.method === "POST" && p === "/gsb/atualizar-cache") invalidar.push(DETALHE_PEDIDO, TIPOS_COBRANCA);
   if ((req.method === "PUT" || req.method === "DELETE") && p.startsWith("/admin/usuarios/")) invalidar.push(SESSOES);
   if (req.method !== "GET" && req.method !== "OPTIONS" &&
       (p.startsWith("/solicitacoes") || p.startsWith("/anexos") || p === "/gsb/vinculo-solicitacao")) invalidar.push(CACHE_SOLICITACOES);
@@ -2060,43 +1564,10 @@ const servidor = http.createServer(async (req, res) => {
     }
 
     // ── DETALHE DE UM PEDIDO ESPECÍFICO (aberto a partir da tela de Pagamentos) ──
+    // Por id no gsb-dw; reserva = janela de datas (?data=) como antes. Acesso, mensagens e códigos: lib/detalhePedido.
     if (req.method === "GET" && p === "/gsb/detalhe-pedido") {
-      const user = await getSession(req);
-      if (!user) return json(res, 401, { error: "Não autenticado" });
-      if (!user.admin && !user.acesso_financeiro) return json(res, 403, { error: "Sem acesso financeiro" });
-      const idPedidoCompra = (parsed.query.id || "").toString();
-      if (!idPedidoCompra) return json(res, 400, { error: "Informe ?id=" });
-      const dataRef = (parsed.query.data || "").toString();
-      try {
-        let dIni, dFim;
-        let dataValida = null;
-        if (dataRef) {
-          // já sabemos a data exata do pedido (veio da tela de Pagamentos) — busca só perto dela,
-          // bem mais rápido. Se a solicitação de origem for muito mais antiga, o buscarHistorico
-          // segue os vínculos de id (lib/historicoCadeia) e traz a cadeia completa sozinho.
-          const dataParte = dataRef.split(" ")[0].split("T")[0]; // remove hora, se vier junto (ex: "2026-09-02 00:00:00")
-          const d = new Date(dataParte + "T00:00:00");
-          if (!isNaN(d.getTime())) dataValida = d;
-        }
-        if (dataValida) {
-          dIni = formatarDataGSB(somarDias(dataValida, -90));
-          dFim = formatarDataGSB(somarDias(dataValida, 15));
-        } else {
-          const fim = new Date();
-          const inicio = new Date();
-          inicio.setDate(inicio.getDate() - 730);
-          dIni = formatarDataGSB(inicio);
-          dFim = formatarDataGSB(fim);
-        }
-        const dados = await buscarHistorico(dIni, dFim);
-        const encontrado = dados.find(
-          (s) => s.itens.some((it) => String(it.idPedidoCompra) === idPedidoCompra) || s.idSolicitacaoCompra === `pedido-${idPedidoCompra}`
-        );
-        if (!encontrado) return json(res, 404, { error: "Detalhe não encontrado nessa janela de datas" });
-        return json(res, 200, encontrado);
-      } catch (e) {
-        return json(res, 500, { error: "Erro ao buscar detalhe: " + e.message });
-      }
+      const r = await DETALHE_PEDIDO.responder(await getSession(req), parsed.query);
+      return json(res, r.status, r.body);
     }
 
     // ── SOLICITAÇÕES DE COMPRA ────────────────────────────
