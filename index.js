@@ -1144,7 +1144,7 @@ const servidor = http.createServer(async (req, res) => {
         const ligado = vinculoGsb.pedidoLigadoAoGsb(v.linhas, g);
         if (ligado) return json(res, 409, { error: `Essa solicitação do GSB já está vinculada ao pedido nº ${ligado.numeroApp} do app.` });
         await sbPatch("solicitacoescompras",
-          { numero_solicitacao_gsb: String(g.numeroSolicitacao), id_solicitacao_compra_gsb: g.idSolicitacaoCompra },
+          { numero_solicitacao_gsb: vinculoGsb.normalizarNumeroSolicitacao(g.numeroSolicitacao), id_solicitacao_compra_gsb: g.idSolicitacaoCompra },
           `id=eq.${encodeURIComponent(idApp)}`);
       } catch (e) {
         console.error("Falha ao gravar vínculo com o GSB");
@@ -1702,7 +1702,10 @@ const servidor = http.createServer(async (req, res) => {
       const upd = {};
       if (body.status) upd.status = body.status;
       if (body.id_comprador) { upd.id_comprador = body.id_comprador; upd.comprador_nome = user.nome; }
-      if (body.numero_solicitacao_gsb) upd.numero_solicitacao_gsb = body.numero_solicitacao_gsb;
+      if (body.numero_solicitacao_gsb) {
+        const numGsb = vinculoGsb.normalizarNumeroSolicitacao(body.numero_solicitacao_gsb);
+        if (numGsb) upd.numero_solicitacao_gsb = numGsb;
+      }
       if (body.id_solicitacao_compra_gsb) upd.id_solicitacao_compra_gsb = body.id_solicitacao_compra_gsb;
       await sbPatch("solicitacoescompras", upd, `id=eq.${id}`);
       return json(res, 200, { ok: true });

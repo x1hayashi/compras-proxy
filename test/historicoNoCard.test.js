@@ -246,3 +246,16 @@ test("historico-vinculos: solicitação só com itens Pendente (grupo aberto) ca
   assert.deepStrictEqual(r.naoEncontrados, ["608"]);
   assert.deepStrictEqual(r.resumos["606"].linhaDoTempo.filter((p) => p.atual).map((p) => p.chave), ["aprovacao"]);
 });
+
+test("caso real 49489 HBA: app gravou \"049489\" (sem id) e casa com o card GSB \"49489\"/HBA", () => {
+  const linha = app({ id: 700, filial_sigla: "HBA", numero_solicitacao_gsb: "049489", id_solicitacao_compra_gsb: null });
+  const cards = [
+    card("46549", { numeroSolicitacao: "49489", filialSigla: "HBA" }),
+    card("46550", { numeroSolicitacao: "49489", filialSigla: "HGO" }), // mesma numeração, outra filial
+    card("46551", { numeroSolicitacao: "49490", filialSigla: "HBA" }), // outro número
+  ];
+  assert.deepStrictEqual(h.cardsDoVinculo(cards, linha).map((c) => c.idSolicitacaoCompra), ["46549"]);
+  // HGO sem zero continua igual
+  const hgo = app({ numero_solicitacao_gsb: "49481", id_solicitacao_compra_gsb: null });
+  assert.deepStrictEqual(h.cardsDoVinculo([card("46541", { numeroSolicitacao: "49481" })], hgo).map((c) => c.idSolicitacaoCompra), ["46541"]);
+});

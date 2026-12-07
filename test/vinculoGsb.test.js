@@ -183,3 +183,59 @@ test("rotas novas estão no index.js e em ROTAS_ESSENCIAIS", () => {
   assert.deepStrictEqual(rotasFaltando(fonte).map(descreverRota), []);
   assert.ok(fonte.includes("aplicarVinculosHistorico("), "histórico aplica vínculos");
 });
+
+test("normalizarNumeroSolicitacao: tira zeros à esquerda só de número puro", () => {
+  const n = v.normalizarNumeroSolicitacao;
+  assert.strictEqual(n("049489"), "49489");
+  assert.strictEqual(n(" 049489 "), "49489");
+  assert.strictEqual(n("49489"), "49489");
+  assert.strictEqual(n(49489), "49489");
+  assert.strictEqual(n("0"), "0");
+  assert.strictEqual(n("00"), "0");
+  assert.strictEqual(n("ABC-049"), "ABC-049");
+  assert.strictEqual(n(" 0A1 "), "0A1");
+  assert.strictEqual(n(""), "");
+  assert.strictEqual(n("   "), "");
+  assert.strictEqual(n(null), "");
+  assert.strictEqual(n(undefined), "");
+});
+
+test("chaveNumeroFilial: \"049489\" e \"49489\" na mesma filial são a mesma chave; filial/número diferente não", () => {
+  assert.strictEqual(v.chaveNumeroFilial("049489", "HBA"), v.chaveNumeroFilial("49489", "HBA"));
+  assert.strictEqual(v.chaveNumeroFilial("049481", "hgo"), v.chaveNumeroFilial("49481", "HGO"));
+  assert.notStrictEqual(v.chaveNumeroFilial("49489", "HBA"), v.chaveNumeroFilial("49489", "HGO"));
+  assert.notStrictEqual(v.chaveNumeroFilial("049489", "HBA"), v.chaveNumeroFilial("49488", "HBA"));
+  assert.strictEqual(v.chaveNumeroFilial("", "HBA"), null);
+  // ids não passam pela normalização do número
+  assert.strictEqual(v.idBase("0123-p4"), "0123");
+});
+
+test("aplicarVinculosApp / pedidoLigadoAoGsb: app \"049489\"/HBA liga o card do Histórico \"49489\"/HBA", () => {
+  const linhas = [
+    { id: 900, status: "lançada", solicitante_nome: "Bia", filial_sigla: "HBA", numero_solicitacao_gsb: "049489", id_solicitacao_compra_gsb: null },
+    { id: 901, status: "lançada", filial_sigla: "HGO", numero_solicitacao_gsb: "49481", id_solicitacao_compra_gsb: null },
+  ];
+  const indice = v.vinculosParaHistorico(linhas);
+  const cards = [
+    card("46549", "49489", "2026-11-20", [], { filialSigla: "HBA" }),
+    card("46541", "49481", "2026-11-20", []),
+    card("46542", "049481", "2026-11-20", []),            // HGO com zero também casa
+    card("46560", "49489", "2026-11-20", []),             // mesmo nº, outra filial (HGO): não casa
+    card("46561", "49488", "2026-11-20", [], { filialSigla: "HBA" }), // outro nº: não casa
+  ];
+  const out = v.aplicarVinculosApp(cards, indice);
+  assert.deepStrictEqual(out.map((c) => c.vinculoApp ? c.vinculoApp.idApp : null), ["900", "901", "901", null, null]);
+  const g = { idSolicitacaoCompra: "46549", numeroSolicitacao: "49489", filialSigla: "HBA" };
+  assert.strictEqual(v.pedidoLigadoAoGsb(linhas, g).idApp, "900");
+  assert.strictEqual(v.pedidoLigadoAoGsb(linhas, { ...g, filialSigla: "HGO" }), null);
+  // candidatas: card já ligado por "049489" fica de fora
+  const ligados = v.ligadosDoApp(linhas);
+  assert.ok(ligados.numerosFilial.has(v.chaveNumeroFilial("49489", "HBA")));
+});
+
+test("gravação do vínculo normaliza o nº (PUT /solicitacoes/… e PUT /gsb/vinculo-solicitacao)", () => {
+  const fonte = fs.readFileSync(path.join(__dirname, "..", "index.js"), "utf8");
+  assert.match(fonte, /numero_solicitacao_gsb: vinculoGsb\.normalizarNumeroSolicitacao\(g\.numeroSolicitacao\)/);
+  assert.match(fonte, /vinculoGsb\.normalizarNumeroSolicitacao\(body\.numero_solicitacao_gsb\)/);
+  assert.doesNotMatch(fonte, /upd\.numero_solicitacao_gsb = body\.numero_solicitacao_gsb/);
+});
