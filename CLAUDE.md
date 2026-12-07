@@ -44,6 +44,10 @@ A fonte da verdade é `lib/rotasEssenciais.js` (a checagem usa exatamente essa l
 - `GET /admin/debug-pagamentos`
 - `GET /gsb/estoque/saldos`
 - `GET /gsb/estoque/extrato`
+- `GET /gsb/estoque/grupos`
+- `POST /gsb/estoque/grupos`
+- `PUT /gsb/estoque/grupos/…`
+- `DELETE /gsb/estoque/grupos/…`
 - `GET /gsb/pagamentos-abertos`
 - `GET /gsb/detalhe-pedido`
 - `GET /solicitacoes`
@@ -62,7 +66,8 @@ A fonte da verdade é `lib/rotasEssenciais.js` (a checagem usa exatamente essa l
 - `PUT /admin/usuarios/…`
 - `DELETE /admin/usuarios/…`
 
-(`…` = prefixo: `/solicitacoes/…` cobre `/solicitacoes/:id`; `/anexos/…/url` cobre `/anexos/:id/url`.)
+(`…` = prefixo: `/solicitacoes/…` cobre `/solicitacoes/:id`; `/anexos/…/url` cobre `/anexos/:id/url`;
+`PUT /gsb/estoque/grupos/…` cobre `/:id` (renomear) e `/:id/produtos`, separados por regex no mesmo bloco.)
 
 Se precisar **mesmo** retirar ou renomear uma rota, atualize `lib/rotasEssenciais.js` e esta
 lista **no mesmo commit**. Rota nova importante: acrescente nos dois.
@@ -98,3 +103,13 @@ lista **no mesmo commit**. Rota nova importante: acrescente nos dois.
   memoizada 5 min (`HIST_VINCULOS_FALLBACK`); não achou → `naoEncontrados`.
 - Resposta em cache 60 s (`CACHE_HIST_VINCULOS`), limpo junto com `CACHE_SOLICITACOES` (gravações de
   solicitações e de `/gsb/vinculo-solicitacao`).
+
+## Grupos de produtos equivalentes do Estoque (`/gsb/estoque/grupos…`)
+- Tabelas `estoque_grupos_equivalentes` e `estoque_grupos_equivalentes_itens` (SQL entregue à parte, banco do app).
+  Lógica pura em `lib/gruposEstoque.js` (testada em `test/gruposEstoque.test.js`).
+- `GET` (qualquer logado): `{ tabelaDisponivel, podeEditar (= admin), grupos:[{ id, nome, produtos, criadoPorNome,
+  atualizadoEm }] }`. Sem tabela → 200 com `tabelaDisponivel:false` (nunca derruba o painel). Cache 60 s
+  (`GRUPOS_ESTOQUE_CACHE`), limpo em toda escrita.
+- Escritas **só admin** (403 "Somente admin" antes de tocar no banco): `POST` (nome 2–80, único sem caixa; 2+ produtos
+  do estoque de uso), `PUT /:id` (renomear), `PUT /:id/produtos` (`adicionar`/`remover`), `DELETE /:id` (cascade).
+  Produto em outro grupo / nome repetido → 409; tabela ausente → 503 `TABELA_AUSENTE`; corpo malformado → 400.

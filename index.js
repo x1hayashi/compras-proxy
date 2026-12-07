@@ -13,6 +13,7 @@ const { marcarDuplicatas } = require("./lib/duplicatas");
 const decisoesDup = require("./lib/decisoesDuplicidade");
 const vinculoGsb = require("./lib/vinculoGsb");
 const estoque = require("./lib/estoque");
+const gruposEstoque = require("./lib/gruposEstoque");
 const { idsCobrancaCartao, pagamentoCartaoAberto, grupoPedidoEntregue } = require("./lib/cobrancaCartao");
 const { enviarJson } = require("./lib/resposta");
 const { criarCacheTtl } = require("./lib/cacheTtl");
@@ -1219,6 +1220,52 @@ const CACHE_SOLICITACOES = criarCacheTtl({ ttlMs: 20 * 1000, max: 200 });
 const CACHE_HIST_VINCULOS = criarCacheTtl({ ttlMs: 60 * 1000, max: 100 });
 const HIST_VINCULOS_FALLBACK = criarCacheTtl({ ttlMs: 5 * 60 * 1000, max: 4 });
 
+// ── GRUPOS DE PRODUTOS EQUIVALENTES DO ESTOQUE (tabelas estoque_grupos_equivalentes[_itens]) ──
+// Leitura: qualquer usuário logado (cache curto, invalidado nas escritas). Escrita: só admin.
+// Sem as tabelas: GET responde tabelaDisponivel:false (o painel segue sem grupos) e as escritas 503.
+// Lógica pura em lib/gruposEstoque.js.
+const GRUPOS_ESTOQUE_TTL_MS = 60 * 1000;
+let GRUPOS_ESTOQUE_CACHE = { grupos: [], tabelaAusente: false, em: 0 };
+async function carregarGruposEstoque(forcar = false) {
+  if (!forcar && Date.now() - GRUPOS_ESTOQUE_CACHE.em < GRUPOS_ESTOQUE_TTL_MS) return GRUPOS_ESTOQUE_CACHE;
+  try {
+    const [linhasGrupos, linhasItens] = await Promise.all([
+      sbGet(gruposEstoque.TABELA_GRUPOS, "select=id,nome,criado_por_nome,atualizado_em&order=id.asc&limit=2000"),
+      sbGet(gruposEstoque.TABELA_ITENS, "select=id,id_grupo,id_produto&order=id.asc&limit=50000"),
+    ]);
+    GRUPOS_ESTOQUE_CACHE = { grupos: gruposEstoque.montarGrupos(linhasGrupos, linhasItens), tabelaAusente: false, em: Date.now() };
+  } catch (e) {
+    if (gruposEstoque.tabelaAusente(e)) {
+      GRUPOS_ESTOQUE_CACHE = { grupos: [], tabelaAusente: true, em: Date.now() };
+    } else {
+      console.error("Falha ao ler grupos de produtos equivalentes");
+      return { grupos: [], tabelaAusente: false, erro: true, em: 0 };
+    }
+  }
+  return GRUPOS_ESTOQUE_CACHE;
+}
+function invalidarGruposEstoque() { GRUPOS_ESTOQUE_CACHE = { grupos: [], tabelaAusente: false, em: 0 }; }
+// Corpo cru (para distinguir corpo malformado → 400); corta o que passar de 64 KB.
+function lerCorpoTexto(req) {
+  return new Promise((resolve) => {
+    let b = "";
+    req.on("data", (c) => { if (b.length < 65536) b += c; });
+    req.on("end", () => resolve(b));
+    req.on("error", () => resolve(""));
+  });
+}
+// Nomes dos produtos do estoque de uso (foto de saldos; carrega se ainda não houver, como o extrato).
+async function nomesProdutosEstoque() {
+  if (!DW_ATIVO) return { status: 503, erro: "Base de estoque indisponível" };
+  try {
+    const foto = await ESTOQUE_CACHE.obter();
+    return { nomes: gruposEstoque.nomesProdutos(foto.itens) };
+  } catch (e) {
+    console.error("Erro ao buscar estoque no DW (grupos):", msgCurtaErroDw(e));
+    return { status: 502, erro: "Não foi possível conferir os produtos no estoque agora." };
+  }
+}
+
 function readBody(req) {
   return new Promise((resolve) => {
     let b = "";
@@ -1805,6 +1852,163 @@ const servidor = http.createServer(async (req, res) => {
         console.error("Erro ao buscar extrato no DW:", msgCurtaErroDw(e));
         return json(res, 502, { error: "Erro ao buscar extrato: " + msgCurtaErroDw(e) });
       }
+    }
+
+    // ── GRUPOS DE PRODUTOS EQUIVALENTES (leitura: qualquer logado; escrita: só admin) ──
+    if (req.method === "GET" && p === "/gsb/estoque/grupos") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      const g = await carregarGruposEstoque();
+      if (g.erro) return json(res, 502, { error: "Não foi possível ler os grupos agora." });
+      return json(res, 200, { tabelaDisponivel: !g.tabelaAusente, podeEditar: !!user.admin, grupos: g.grupos });
+    }
+
+    if (req.method === "POST" && p === "/gsb/estoque/grupos") {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      if (!user.admin) return json(res, 403, { error: "Somente admin" });
+      const corpo = gruposEstoque.parseCorpo(await lerCorpoTexto(req));
+      if (!corpo.ok) return json(res, 400, { error: corpo.erro });
+      const v = gruposEstoque.validarCriacao(corpo.corpo);
+      if (!v.ok) return json(res, 400, { error: v.erro });
+      const atual = await carregarGruposEstoque(true);
+      if (atual.tabelaAusente) return json(res, 503, gruposEstoque.ERRO_TABELA_AUSENTE);
+      if (atual.erro) return json(res, 502, { error: "Não foi possível ler os grupos agora." });
+      if (atual.grupos.length >= gruposEstoque.MAX_GRUPOS) {
+        return json(res, 400, { error: `Limite de ${gruposEstoque.MAX_GRUPOS} grupos atingido.` });
+      }
+      const est = await nomesProdutosEstoque();
+      if (est.erro) return json(res, est.status, { error: est.erro });
+      const faltam = gruposEstoque.produtosInexistentes(v.produtos, est.nomes);
+      if (faltam.length) return json(res, 400, { error: gruposEstoque.mensagemInexistentes(faltam) });
+      const cn = gruposEstoque.conflitoNome(atual.grupos, v.nome);
+      if (cn) return json(res, 409, { error: `Já existe um grupo chamado "${cn.nome}".` });
+      const cp = gruposEstoque.conflitosProduto(atual.grupos, v.produtos);
+      if (cp.length) return json(res, 409, { error: gruposEstoque.mensagemConflitoProduto(cp[0], est.nomes) });
+      const agora = new Date().toISOString();
+      let idGrupo = null;
+      try {
+        const criado = await sbInsert(gruposEstoque.TABELA_GRUPOS, {
+          nome: v.nome, ...gruposEstoque.autoria(user, "criado_por"), criado_em: agora,
+          ...gruposEstoque.autoria(user, "atualizado_por"), atualizado_em: agora,
+        });
+        idGrupo = criado && criado[0] && criado[0].id;
+        if (idGrupo == null) throw new Error("grupo sem id");
+        await sbInsert(gruposEstoque.TABELA_ITENS, v.produtos.map((idProduto) => ({
+          id_grupo: idGrupo, id_produto: idProduto, ...gruposEstoque.autoria(user, "adicionado_por"), adicionado_em: agora,
+        })));
+      } catch (e) {
+        invalidarGruposEstoque();
+        // itens falharam depois do grupo criado → desfaz o grupo (os itens saem por cascade)
+        if (idGrupo != null) {
+          // falha ao desfazer: ignora (o grupo vazio aparece na lista e pode ser excluído)
+          try { await sbDelete(gruposEstoque.TABELA_GRUPOS, `id=eq.${encodeURIComponent(idGrupo)}`); } catch { }
+        }
+        if (gruposEstoque.tabelaAusente(e)) return json(res, 503, gruposEstoque.ERRO_TABELA_AUSENTE);
+        if (gruposEstoque.erroUnicidade(e)) {
+          return json(res, 409, { error: "Outro usuário acabou de usar esse nome ou um desses produtos. Atualize e tente de novo." });
+        }
+        console.error("Falha ao criar grupo de produtos equivalentes");
+        return json(res, 502, { error: "Não foi possível criar o grupo agora." });
+      }
+      invalidarGruposEstoque();
+      return json(res, 201, { ok: true, grupo: {
+        id: Number(idGrupo), nome: v.nome, produtos: v.produtos, criadoPorNome: user.nome || null, atualizadoEm: agora,
+      } });
+    }
+
+    if (req.method === "PUT" && p.startsWith("/gsb/estoque/grupos/")) {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      if (!user.admin) return json(res, 403, { error: "Somente admin" });
+      const rota = gruposEstoque.rotaGrupo(p);
+      if (!rota) return json(res, 404, { error: "Rota não encontrada" });
+      const corpo = gruposEstoque.parseCorpo(await lerCorpoTexto(req));
+      if (!corpo.ok) return json(res, 400, { error: corpo.erro });
+      const v = rota.sub === "produtos"
+        ? gruposEstoque.validarAlteracaoProdutos(corpo.corpo)
+        : gruposEstoque.validarRenomear(corpo.corpo);
+      if (!v.ok) return json(res, 400, { error: v.erro });
+      const atual = await carregarGruposEstoque(true);
+      if (atual.tabelaAusente) return json(res, 503, gruposEstoque.ERRO_TABELA_AUSENTE);
+      if (atual.erro) return json(res, 502, { error: "Não foi possível ler os grupos agora." });
+      const grupo = atual.grupos.find((g) => g.id === rota.id);
+      if (!grupo) return json(res, 404, { error: "Grupo não encontrado." });
+      const agora = new Date().toISOString();
+      const filtroGrupo = `id=eq.${encodeURIComponent(grupo.id)}`;
+      const marca = { ...gruposEstoque.autoria(user, "atualizado_por"), atualizado_em: agora };
+      let produtosFinal = grupo.produtos.slice();
+      let nomeFinal = grupo.nome;
+      try {
+        if (rota.sub === "produtos") {
+          const ja = new Set(grupo.produtos);
+          const adicionar = v.adicionar.filter((id) => !ja.has(id));
+          const remover = v.remover.filter((id) => ja.has(id)); // fora do grupo → ignorado
+          if (adicionar.length) {
+            const cp = gruposEstoque.conflitosProduto(atual.grupos, adicionar, grupo.id);
+            const est = await nomesProdutosEstoque();
+            if (est.erro) return json(res, est.status, { error: est.erro });
+            if (cp.length) return json(res, 409, { error: gruposEstoque.mensagemConflitoProduto(cp[0], est.nomes) });
+            const faltam = gruposEstoque.produtosInexistentes(adicionar, est.nomes);
+            if (faltam.length) return json(res, 400, { error: gruposEstoque.mensagemInexistentes(faltam) });
+          }
+          const rem = new Set(remover);
+          produtosFinal = grupo.produtos.filter((id) => !rem.has(id)).concat(adicionar);
+          if (produtosFinal.length > gruposEstoque.MAX_PRODUTOS_GRUPO) {
+            return json(res, 400, { error: `Um grupo pode ter no máximo ${gruposEstoque.MAX_PRODUTOS_GRUPO} produtos.` });
+          }
+          if (remover.length) {
+            await sbDelete(gruposEstoque.TABELA_ITENS,
+              `id_grupo=eq.${encodeURIComponent(grupo.id)}&id_produto=in.(${remover.join(",")})`);
+          }
+          if (adicionar.length) {
+            await sbInsert(gruposEstoque.TABELA_ITENS, adicionar.map((idProduto) => ({
+              id_grupo: grupo.id, id_produto: idProduto, ...gruposEstoque.autoria(user, "adicionado_por"), adicionado_em: agora,
+            })));
+          }
+          await sbPatch(gruposEstoque.TABELA_GRUPOS, marca, filtroGrupo);
+        } else {
+          const cn = gruposEstoque.conflitoNome(atual.grupos, v.nome, grupo.id);
+          if (cn) return json(res, 409, { error: `Já existe um grupo chamado "${cn.nome}".` });
+          await sbPatch(gruposEstoque.TABELA_GRUPOS, { nome: v.nome, ...marca }, filtroGrupo);
+          nomeFinal = v.nome;
+        }
+      } catch (e) {
+        invalidarGruposEstoque();
+        if (gruposEstoque.tabelaAusente(e)) return json(res, 503, gruposEstoque.ERRO_TABELA_AUSENTE);
+        if (gruposEstoque.erroUnicidade(e)) {
+          return json(res, 409, { error: "Outro usuário acabou de usar esse nome ou um desses produtos. Atualize e tente de novo." });
+        }
+        console.error("Falha ao alterar grupo de produtos equivalentes");
+        return json(res, 502, { error: "Não foi possível alterar o grupo agora." });
+      }
+      invalidarGruposEstoque();
+      return json(res, 200, { ok: true, grupo: {
+        id: grupo.id, nome: nomeFinal, produtos: produtosFinal, criadoPorNome: grupo.criadoPorNome, atualizadoEm: agora,
+      } });
+    }
+
+    if (req.method === "DELETE" && p.startsWith("/gsb/estoque/grupos/")) {
+      const user = await getSession(req);
+      if (!user) return json(res, 401, { error: "Não autenticado" });
+      if (!user.admin) return json(res, 403, { error: "Somente admin" });
+      const rota = gruposEstoque.rotaGrupo(p);
+      if (!rota || rota.sub) return json(res, 404, { error: "Rota não encontrada" });
+      const atual = await carregarGruposEstoque(true);
+      if (atual.tabelaAusente) return json(res, 503, gruposEstoque.ERRO_TABELA_AUSENTE);
+      if (atual.erro) return json(res, 502, { error: "Não foi possível ler os grupos agora." });
+      const grupo = atual.grupos.find((g) => g.id === rota.id);
+      if (!grupo) return json(res, 404, { error: "Grupo não encontrado." });
+      try {
+        await sbDelete(gruposEstoque.TABELA_GRUPOS, `id=eq.${encodeURIComponent(grupo.id)}`);
+      } catch (e) {
+        invalidarGruposEstoque();
+        if (gruposEstoque.tabelaAusente(e)) return json(res, 503, gruposEstoque.ERRO_TABELA_AUSENTE);
+        console.error("Falha ao excluir grupo de produtos equivalentes");
+        return json(res, 502, { error: "Não foi possível excluir o grupo agora." });
+      }
+      invalidarGruposEstoque();
+      return json(res, 200, { ok: true, id: grupo.id });
     }
 
     if (req.method === "GET" && p === "/gsb/pagamentos-abertos") {
