@@ -22,6 +22,7 @@ const { montarHistorico } = require("./lib/montarHistorico");
 const detalhePedido = require("./lib/detalhePedido");
 // Minhas/Todas: qualquer sessão alterna (meus=0 → todas, meus=1 → só as dela); default admin=todas, demais=minhas.
 const { escopoSomenteMeus } = require("./lib/escopo");
+const permissaoLancada = require("./lib/permissaoLancada");
 
 // ── CONFIG ────────────────────────────────────────────────
 const GSB_HOST  = "api-normalizada.gsbsoftware.com.br";
@@ -1699,6 +1700,16 @@ const servidor = http.createServer(async (req, res) => {
       if (!user) return json(res, 401, { error: "Não autenticado" });
       const id = p.split("/")[2];
       const body = await readBody(req);
+      // Marcar/desmarcar lançada (e nº GSB junto com "lançada"): admin, ou `pode_marcar_lancada` na mesma filial.
+      // Só lê a linha quando o status pedido é lançada/pendente; o 403 sai antes de qualquer gravação.
+      if (permissaoLancada.corpoPodeEnvolverLancada(body)) {
+        // mesmo filtro do sbPatch abaixo: confere exatamente as linhas que seriam gravadas
+        const linhas = await sbGet("solicitacoescompras", `id=eq.${id}&select=id,status,filial_sigla,filial_nome`);
+        const alvos = Array.isArray(linhas) && linhas.length ? linhas : [null];
+        const negado = alvos.some((l) => permissaoLancada.exigePermissaoLancada(l ? l.status : null, body)
+          && !permissaoLancada.podeAlterarLancada(user, l));
+        if (negado) return json(res, 403, { error: "Sem permissão para marcar/desmarcar lançada" });
+      }
       const upd = {};
       if (body.status) upd.status = body.status;
       if (body.id_comprador) { upd.id_comprador = body.id_comprador; upd.comprador_nome = user.nome; }
@@ -1893,7 +1904,7 @@ const servidor = http.createServer(async (req, res) => {
     if (req.method === "GET" && p === "/admin/usuarios") {
       const user = await getSession(req);
       if (!user || !user.admin) return json(res, 403, { error: "Somente admin" });
-      const rows = await sbGet("usuarios", `select=id,nome,whatsapp,filial,status,admin,acesso_financeiro,id_funcionario_gsb&order=nome.asc`);
+      const rows = await sbGet("usuarios", `select=id,nome,whatsapp,filial,status,admin,acesso_financeiro,pode_marcar_lancada,id_funcionario_gsb&order=nome.asc`);
       return json(res, 200, rows || []);
     }
 
@@ -1919,6 +1930,7 @@ const servidor = http.createServer(async (req, res) => {
       if (body.status) upd.status = body.status;
       if (typeof body.admin === "boolean") upd.admin = body.admin;
       if (typeof body.acesso_financeiro === "boolean") upd.acesso_financeiro = body.acesso_financeiro;
+      if (typeof body.pode_marcar_lancada === "boolean") upd.pode_marcar_lancada = body.pode_marcar_lancada;
       if (body.id_funcionario_gsb !== undefined) upd.id_funcionario_gsb = body.id_funcionario_gsb ? Number(body.id_funcionario_gsb) : null;
       await sbPatch("usuarios", upd, `id=eq.${id}`);
       return json(res, 200, { ok: true });
