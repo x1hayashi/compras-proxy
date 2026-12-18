@@ -259,3 +259,44 @@ test("caso real 49489 HBA: app gravou \"049489\" (sem id) e casa com o card GSB 
   const hgo = app({ numero_solicitacao_gsb: "49481", id_solicitacao_compra_gsb: null });
   assert.deepStrictEqual(h.cardsDoVinculo([card("46541", { numeroSolicitacao: "49481" })], hgo).map((c) => c.idSolicitacaoCompra), ["46541"]);
 });
+
+// ── vínculo estrito e vínculos legados suspeitos ──
+test("cardsDoVinculo: sem id casa só pelo nº da SOLICITAÇÃO (nunca nº de pedido/cotação)", () => {
+  const linha = app({ id_solicitacao_compra_gsb: null, numero_solicitacao_gsb: "777" });
+  const cards = [
+    card("300", { numeroSolicitacao: "1", numeroPedido: "777" }),
+    card("301", { numeroSolicitacao: "2", numeroCotacao: "777" }),
+    card("pedido-9", { numeroSolicitacao: "777" }),
+    card("302", { numeroSolicitacao: "0777" }),
+  ];
+  assert.deepStrictEqual(h.cardsDoVinculo(cards, linha).map((c) => c.idSolicitacaoCompra), ["302"]);
+  // nº com texto/data gravado à mão: não casa com nada
+  assert.deepStrictEqual(h.cardsDoVinculo([card("400", { numeroSolicitacao: "26102026" })], app({ id_solicitacao_compra_gsb: null, numero_solicitacao_gsb: "26102026" })), []);
+});
+
+test("montarHistoricoVinculos: alertasPorApp suspeitos (sem id) não casam card e saem em alertas", async () => {
+  const cards = [card("500", { numeroSolicitacao: "4567" })];   // solicitação antiga de mesmo nº
+  const linhas = ["pedido", "ambiguo", "excluida"].map((tipo, i) => app({ id: 200 + i, id_solicitacao_compra_gsb: null }))
+    .concat([app({ id: 210, id_solicitacao_compra_gsb: "500" }), app({ id: 211, id_solicitacao_compra_gsb: null })]);
+  const alertasPorApp = {
+    200: { tipo: "pedido", severidade: "erro", mensagem: "é pedido", solicitacoesOrigem: ["49500"] },
+    201: { tipo: "ambiguo", severidade: "alerta", mensagem: "ambíguo" },
+    202: { tipo: "excluida", severidade: "alerta", mensagem: "excluída" },
+    210: { tipo: "pedido", severidade: "erro", mensagem: "ignorado: tem id" },
+    211: { tipo: "nao_encontrado", severidade: "info", mensagem: "x" },
+  };
+  const r = await h.montarHistoricoVinculos({ linhasApp: linhas, cards, cacheCarregado: true, hojeIso: "2026-11-20",
+    podeVerFinanceiro: true, alertasPorApp, duplicidadesPorApp: { 210: { ids: ["211"], mensagem: "dup" }, 999: { ids: ["1"] } } });
+  assert.deepStrictEqual(Object.keys(r.resumos).sort(), ["210", "211"]);   // com id casa; 211 (nº ok) casa e perde o "não encontrado"
+  assert.deepStrictEqual(r.naoEncontrados.sort(), ["200", "201", "202"]);
+  assert.deepStrictEqual(Object.keys(r.alertas).sort(), ["200", "201", "202", "210"]);
+  assert.deepStrictEqual(r.alertas["200"].solicitacoesOrigem, ["49500"]);
+  assert.deepStrictEqual(r.duplicidades, { 210: { ids: ["211"], mensagem: "dup" } });
+});
+
+test("vinculoBloqueado: com id nunca bloqueia; sem id bloqueia texto/data e alertas suspeitos", () => {
+  assert.strictEqual(h.vinculoBloqueado(app({ numero_solicitacao_gsb: "PEDIDO 43317" })), false);
+  assert.strictEqual(h.vinculoBloqueado(app({ id_solicitacao_compra_gsb: null, numero_solicitacao_gsb: "PEDIDO 43317" })), true);
+  assert.strictEqual(h.vinculoBloqueado(app({ id_solicitacao_compra_gsb: null, vinculoAlerta: { tipo: "nao_encontrado" } })), false);
+  assert.strictEqual(h.vinculoBloqueado(app({ id_solicitacao_compra_gsb: null, vinculoAlerta: { tipo: "excluida" } })), true);
+});

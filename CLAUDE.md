@@ -127,3 +127,16 @@ lista **no mesmo commit**. Rota nova importante: acrescente nos dois.
 - Escritas **só admin** (403 "Somente admin" antes de tocar no banco): `POST` (nome 2–80, único sem caixa; 2+ produtos
   do estoque de uso), `PUT /:id` (renomear), `PUT /:id/produtos` (`adicionar`/`remover`), `DELETE /:id` (cascade).
   Produto em outro grupo / nome repetido → 409; tabela ausente → 503 `TABELA_AUSENTE`; corpo malformado → 400.
+
+## Vínculo app ↔ solicitação GSB (`lib/vinculoGsb.js`, testado em `test/vinculoGsb.test.js`)
+- Nº digitado: `validarNumeroSolicitacaoGsb` (só dígitos; texto → `texto_invalido`, datas → `data_invalida`) e
+  `classificarVinculoGsb` contra o índice leve do GSB (`carregarIndiceGsb`: `app_gsb_tabela` de `solicitacoescompras` e
+  `pedidoscompras` desde 2024-01-01, 15 min, limpo em `POST /gsb/atualizar-cache`; sem DW/erro → cards do `HIST_CACHE`,
+  `parcial`, que não afirma "não encontrado"). Pedido → origem via `buscarSolicitacoesOrigemPedido` (Histórico, depois RPC).
+- `PUT /solicitacoes/:id`: id (1 clique) ou nº; formato → 400, pedido/ambíguo → 409, não encontrado/excluída → salva só o
+  nº com `aviso`. Mesmo nº em outra solicitação do app nunca bloqueia: `avisoDuplicidade`.
+- Vínculo/desvínculo (`PUT/DELETE /gsb/vinculo-solicitacao`) e lista de candidatas: admin ou `pode_marcar_lancada` na
+  mesma filial. Modal (`GET /gsb/vinculo-candidatas?idApp=`): quem vê a solicitação (`candidatasParaSolicitacaoModal`).
+- Auto-vínculo (`executarAutoVinculoPendentes`, depois de cada `atualizarHistorico`): só `escolherAutoVinculo` (cobertura 1,
+  pontuação ≥ 85, folga ≥ 15, solicitante não diferente, candidata livre). PATCH com filtro `status=eq.pendente&…is.null`,
+  `comprador_nome = "Automático (GSB)"`. Desfazer um automático volta a pendente e grava descarte (não re-vincula).

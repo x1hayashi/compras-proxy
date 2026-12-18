@@ -95,3 +95,36 @@ test("index.js: PUT /solicitacoes/:id checa a permissão antes do sbPatch; admin
   assert.ok(/status,admin,acesso_financeiro,pode_marcar_lancada/.test(src), "GET /admin/usuarios deve trazer a coluna");
   assert.ok(src.includes('typeof body.pode_marcar_lancada === "boolean"'), "PUT /admin/usuarios deve aceitar a coluna");
 });
+
+const { exigePermissaoVinculo, corpoAlteraVinculo } = require("../lib/permissaoLancada");
+
+test("vínculo GSB: editar em solicitação lançada (ou marcando lançada) exige a permissão; pendente sem mudança não", () => {
+  assert.strictEqual(corpoAlteraVinculo({ numero_solicitacao_gsb: "49608" }), true);
+  assert.strictEqual(corpoAlteraVinculo({ id_solicitacao_compra_gsb: "1" }), true);
+  assert.strictEqual(corpoAlteraVinculo({ status: "lançada" }), false);
+  assert.strictEqual(corpoPodeEnvolverLancada({ numero_solicitacao_gsb: "49608" }), true);
+  assert.strictEqual(exigePermissaoVinculo("lançada", { numero_solicitacao_gsb: "49608" }), true);
+  assert.strictEqual(exigePermissaoVinculo("Lançada ", { id_solicitacao_compra_gsb: "1" }), true);
+  assert.strictEqual(exigePermissaoVinculo("pendente", { status: "lançada", id_solicitacao_compra_gsb: "1" }), true);
+  assert.strictEqual(exigePermissaoVinculo("pendente", { numero_solicitacao_gsb: "49608" }), false);
+  assert.strictEqual(exigePermissaoVinculo("lançada", { status: "lançada" }), false);
+  // portador da permissão edita vínculo só na filial dele
+  assert.strictEqual(podeAlterarLancada(portadorHgo, { ...solHgo, status: "lançada" }), true);
+  assert.strictEqual(podeAlterarLancada(portadorHgo, { ...solHba, status: "lançada" }), false);
+  assert.strictEqual(podeAlterarLancada(comumHgo, { ...solHgo, status: "lançada" }), false);
+});
+
+test("index.js: PUT /solicitacoes/:id checa vínculo antes de gravar; rotas de vínculo usam podeAlterarLancada", () => {
+  const src = fs.readFileSync(path.join(__dirname, "..", "index.js"), "utf8");
+  const ini = src.indexOf('if (req.method === "PUT" && p.startsWith("/solicitacoes/"))');
+  const bloco = src.slice(ini, src.indexOf('if (req.method === "DELETE" && p.startsWith("/solicitacoes/"))', ini));
+  const iPerm = bloco.indexOf("exigePermissaoVinculo");
+  const iResolver = bloco.indexOf("resolverVinculoSolicitacao(");
+  const iPatch = bloco.indexOf("sbPatch(");
+  assert.ok(iPerm > 0 && iResolver > iPerm && iPatch > iResolver, "permissão → validação/classificação → sbPatch");
+  assert.ok(bloco.includes("avisoDuplicidade"));
+  const put = src.slice(src.indexOf('if (req.method === "PUT" && p === "/gsb/vinculo-solicitacao")'), src.indexOf('if (req.method === "DELETE" && p === "/gsb/vinculo-solicitacao")'));
+  assert.ok(put.includes("permissaoLancada.podeAlterarLancada(user, pedido)"));
+  assert.ok(put.includes("status: permissaoLancada.LANCADA, id_comprador: user.id, comprador_nome: user.nome"));
+  assert.strictEqual(require("../lib/permissaoLancada").LANCADA, "lançada");
+});
