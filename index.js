@@ -592,7 +592,6 @@ async function atualizarHistorico() {
     HIST_CACHE.data = await buscarHistorico(formatarDataGSB(inicio), formatarDataGSB(fim));
     HIST_CACHE.atualizadoEm = new Date().toISOString();
     console.log(`Histórico atualizado: ${HIST_CACHE.data.length} solicitações (90 dias)`);
-    setImmediate(() => { executarAutoVinculoPendentes().catch(() => {}); });   // segundo plano, nunca bloqueia
   } catch (e) {
     console.error("Erro ao atualizar histórico do GSB:", e.message);
   } finally {
@@ -708,234 +707,8 @@ function filtroDescarte(idApp, idGsb) {
 }
 async function buscarPedidoApp(idApp) {
   const rows = await sbGet("solicitacoescompras",
-    `id=eq.${encodeURIComponent(idApp)}&select=id,status,user_id,solicitante_nome,comprador_nome,filial_sigla,filial_nome,data_solicitacao,criado_em,numero_solicitacao_gsb,id_solicitacao_compra_gsb`);
+    `id=eq.${encodeURIComponent(idApp)}&select=id,status,filial_sigla,filial_nome,numero_solicitacao_gsb,id_solicitacao_compra_gsb`);
   return (rows && rows[0]) || null;
-}
-
-// ── ÍNDICE LEVE DO GSB (id, nº, filial e data de solicitações e pedidos desde 2024) ──
-// Para classificar o nº digitado (solicitação × pedido × excluída × não encontrado). 15 min em cache, limpo em
-// POST /gsb/atualizar-cache. Sem DW ou com erro no DW: reserva com os cards do HIST_CACHE (~90 dias,
-// `parcial:true` → não afirma "não encontrado"/"excluída"), guardada só 1 min. Nunca lança.
-const INDICE_GSB_INICIO = "2024-01-01";
-const INDICE_GSB = criarCacheTtl({ ttlMs: 15 * 60 * 1000, max: 1 });
-function filialPorIdGsb() {
-  const m = new Map();
-  [...(CACHE.filiaisTodas || []), ...(CACHE.filiais || [])].forEach((f) => {
-    if (f && f.idFilial != null && f.siglaFilial) m.set(String(f.idFilial), String(f.siglaFilial).toUpperCase());
-  });
-  return m;
-}
-function indiceGsbReserva() {
-  return { indice: vinculoGsb.indiceDosCards(HIST_CACHE.data), parcial: true, disponivel: !!HIST_CACHE.atualizadoEm };
-}
-async function carregarIndiceGsb() {
-  if (!DW_ATIVO) return indiceGsbReserva();
-  try {
-    return await INDICE_GSB.obter("indice", async () => {
-      try {
-        const args = (t) => ({ p_tabela: t, p_ini: INDICE_GSB_INICIO, p_fim: formatarDataISO(new Date()) });
-        const [solicitacoes, pedidos] = await Promise.all([
-          dwRpc("app_gsb_tabela", args("solicitacoescompras"), 15000),
-          dwRpc("app_gsb_tabela", args("pedidoscompras"), 15000),
-        ]);
-        if (!Array.isArray(solicitacoes) || !Array.isArray(pedidos)) throw new Error("resposta inesperada do DW");
-        const filialPorId = filialPorIdGsb();
-        return { indice: vinculoGsb.indiceDeCabecalhos({ solicitacoes, pedidos, filialPorId }), parcial: false, disponivel: true,
-          semFiliais: filialPorId.size === 0 };
-      } catch (e) {
-        console.error("Índice do GSB indisponível no DW (usando o Histórico em cache):", msgCurtaErroDw(e));
-        return { ...indiceGsbReserva(), falhaDw: true };
-      }
-    }, { validade: (v) => (v.falhaDw || v.semFiliais ? Date.now() + 60 * 1000 : Date.now() + 15 * 60 * 1000) });
-  } catch (e) {
-    return indiceGsbReserva();
-  }
-}
-
-// Nº das solicitações de origem de um pedido do GSB: primeiro o HIST_CACHE; senão o RPC por id do gsb-dw.
-const ORIGENS_PEDIDO = criarCacheTtl({ ttlMs: 15 * 60 * 1000, max: 200 });
-async function buscarSolicitacoesOrigemPedido(idPedidoCompra) {
-  const id = String(idPedidoCompra == null ? "" : idPedidoCompra).trim();
-  if (!/^\d{1,15}$/.test(id)) return [];
-  const doCache = vinculoGsb.origensPorPedidoDosCards(HIST_CACHE.data).get(id);
-  if (doCache && doCache.length) return doCache;
-  if (!DW_ATIVO) return [];
-  try {
-    return await ORIGENS_PEDIDO.obter(id, async () => {
-      const tabelas = await dwRpc("app_gsb_detalhe_pedido", { p_id_pedido: Number(idPedidoCompra) }, 8000);
-      if (!tabelas || typeof tabelas !== "object") return [];
-      const cards = montarHistorico(tabelas, { semente: null, cobrancaCartao: idsCobrancaCartao([]), cadastros: CACHE });
-      return vinculoGsb.origensPorPedidoDosCards(cards).get(id) || [];
-    });
-  } catch (e) {
-    return [];
-  }
-}
-async function completarOrigensPedido(cls) {
-  if (!cls || (cls.tipo !== "pedido" && cls.tipo !== "ambiguo") || (cls.solicitacoesOrigem || []).length) return cls;
-  const idPed = cls.tipo === "pedido" ? cls.idPedidoCompra : (cls.pedido && cls.pedido.idPedidoCompra);
-  if (!idPed) return cls;
-  return vinculoGsb.comOrigens(cls, await buscarSolicitacoesOrigemPedido(idPed));
-}
-
-// Alertas dos vínculos gravados só com nº (sem id GSB): { idApp: alerta }. Nunca lança.
-async function alertasVinculosLegados(linhas) {
-  const alvo = (linhas || []).filter((l) => vinculoGsb.temVinculo(l) && !vinculoGsb.validarIdGsb(l.id_solicitacao_compra_gsb));
-  if (!alvo.length) return {};
-  const idx = await carregarIndiceGsb();
-  const out = {};
-  await Promise.all(alvo.map(async (l) => {
-    try {
-      const cls = await completarOrigensPedido(vinculoGsb.classificarLinhaApp(l, idx.indice));
-      const a = vinculoGsb.alertaDaLinha(l, idx.indice, { parcial: idx.parcial || !idx.disponivel, classificacao: cls });
-      if (a) out[String(l.id)] = a;
-    } catch (e) { /* sem alerta para essa linha */ }
-  }));
-  return out;
-}
-
-// Outras solicitações do app com o mesmo nº/id GSB na mesma filial → { ids, mensagem } ou null. Nunca lança.
-function avisoDuplicidadeDe(linhasVinculadas, { idApp, numeroSolicitacao, idSolicitacaoCompra, filialSigla }) {
-  const ids = vinculoGsb.encontrarDuplicidadesVinculo(linhasVinculadas, {
-    idAppAtual: idApp, numeroSolicitacao, idSolicitacaoCompra, filialSigla,
-  });
-  return ids.length ? { ids, mensagem: vinculoGsb.mensagemDuplicidade(numeroSolicitacao, ids) } : null;
-}
-async function avisoDuplicidadeVinculo(dados) {
-  try {
-    invalidarVinculosApp();
-    const v = await carregarVinculosApp();
-    return avisoDuplicidadeDe(v.linhas, dados);
-  } catch (e) {
-    return null;
-  }
-}
-
-// PUT /solicitacoes/:id com nº/id da solicitação GSB → { upd, aviso? } ou { status, erro } (não grava nada).
-// id (escolha em 1 clique): confere id + filial. nº (digitado): formato → 400; pedido/ambíguo → 409;
-// solicitação → nº + id; não encontrado/excluída/GSB indisponível → só o nº, com `aviso`.
-async function resolverVinculoSolicitacao(linha, body) {
-  const filialApp = vinculoGsb.filialDoApp(linha || {});
-  if (body.id_solicitacao_compra_gsb) {
-    const idGsb = vinculoGsb.validarIdGsb(body.id_solicitacao_compra_gsb);
-    if (!idGsb) return { status: 400, erro: { error: "Id da solicitação do GSB inválido.", codigo: "ID_INVALIDO" } };
-    let g = vinculoGsb.agruparCardsGsb(HIST_CACHE.data).find((x) => x.idSolicitacaoCompra === idGsb);
-    let idx = null;
-    if (!g) {
-      idx = await carregarIndiceGsb();
-      for (const lista of idx.indice.solicitacoesGsb.values()) {
-        g = lista.find((x) => vinculoGsb.idBase(x.idSolicitacaoCompra) === idGsb && !x.deleted_at);
-        if (g) break;
-      }
-    }
-    if (g) {
-      if (filialApp && g.filialSigla && filialApp !== g.filialSigla) {
-        return { status: 409, erro: { error: "A solicitação do GSB é de outra filial.", codigo: "OUTRA_FILIAL" } };
-      }
-      return { upd: { numero_solicitacao_gsb: vinculoGsb.normalizarNumeroSolicitacao(g.numeroSolicitacao), id_solicitacao_compra_gsb: idGsb } };
-    }
-    const v = vinculoGsb.validarNumeroSolicitacaoGsb(body.numero_solicitacao_gsb);
-    if (v.ok && (idx.parcial || !idx.disponivel)) {
-      return { upd: { numero_solicitacao_gsb: v.numero, id_solicitacao_compra_gsb: idGsb },
-        aviso: "Não deu para conferir essa solicitação no GSB agora; o vínculo foi gravado como informado." };
-    }
-    return { status: 409, erro: { error: "Não achei essa solicitação no GSB. Confira a escolha ou informe o número.", codigo: "NAO_ENCONTRADA" } };
-  }
-  const v = vinculoGsb.validarNumeroSolicitacaoGsb(body.numero_solicitacao_gsb);
-  if (!v.ok) return { status: 400, erro: { error: v.mensagem, codigo: v.motivo } };
-  const numGsb = vinculoGsb.normalizarNumeroSolicitacao(body.numero_solicitacao_gsb);
-  let idx = null, cls = null;
-  try {
-    idx = await carregarIndiceGsb();
-    cls = await completarOrigensPedido(vinculoGsb.classificarVinculoGsb({
-      numero: body.numero_solicitacao_gsb, filialSigla: filialApp, dataApp: vinculoGsb.dataReferenciaApp(linha || {}),
-      solicitacoesGsb: idx.indice.solicitacoesGsb, pedidosGsb: idx.indice.pedidosGsb,
-    }));
-  } catch (e) { cls = null; }
-  if (cls && (cls.tipo === "pedido" || cls.tipo === "ambiguo")) {
-    return { status: 409, erro: { error: cls.mensagem, codigo: cls.tipo === "pedido" ? "NUMERO_DE_PEDIDO" : "NUMERO_AMBIGUO",
-      tipo: cls.tipo, solicitacoesOrigem: cls.solicitacoesOrigem || [] } };
-  }
-  if (cls && cls.tipo === "solicitacao") {
-    return { upd: { numero_solicitacao_gsb: numGsb, id_solicitacao_compra_gsb: cls.idSolicitacaoCompra || null } };
-  }
-  let aviso;
-  if (!cls || !idx || !idx.disponivel) aviso = "Não deu para conferir o número no GSB agora; ele foi salvo sem o vínculo exato.";
-  else if (cls.tipo === "nao_encontrado" && idx.parcial) aviso = `Não achei a solicitação nº ${numGsb} nos últimos 90 dias do Histórico; o número foi salvo — confira se está certo.`;
-  else aviso = cls.mensagem;
-  return { upd: { numero_solicitacao_gsb: numGsb, id_solicitacao_compra_gsb: null }, aviso };
-}
-
-// ── AUTO-VÍNCULO: pendente sem vínculo + candidata de alta confiança e sem ambiguidade → vincula e marca "lançada" ──
-// Segundo plano, uma vez por versão do HIST_CACHE, com trava; nunca lança nem bloqueia requisições.
-// O PATCH só pega a linha se ela ainda estiver pendente e sem vínculo (nunca sobrescreve um vínculo gravado).
-// Descartes (vinculo_gsb_descartes) ficam de fora — inclusive o vínculo que alguém acabou de desfazer.
-let AUTO_VINCULO = { rodando: false, versao: null };
-// Reforço em memória (vale mesmo sem a tabela de descartes): "idApp|idGsb" desfeitos neste processo.
-const VINCULOS_DESFEITOS = new Set();
-async function executarAutoVinculoPendentes() {
-  const versao = HIST_CACHE.atualizadoEm;
-  if (AUTO_VINCULO.rodando || !versao || AUTO_VINCULO.versao === versao || !SB_HOSTNAME || !SB_KEY) return { vinculadas: 0 };
-  AUTO_VINCULO = { rodando: true, versao };
-  let vinculadas = 0;
-  try {
-    const pendentes = (await sbGetAll(sbGet, "solicitacoescompras",
-      "select=id,status,user_id,solicitante_nome,filial_sigla,filial_nome,data_solicitacao,criado_em,numero_solicitacao_gsb,id_solicitacao_compra_gsb"
-      + "&status=eq.pendente&numero_solicitacao_gsb=is.null&id_solicitacao_compra_gsb=is.null")) || [];
-    const alvos = pendentes.filter((l) => !vinculoGsb.temVinculo(l) && FILIAIS_PERMITIDAS.includes(vinculoGsb.filialDoApp(l)));
-    if (!alvos.length) return { vinculadas: 0 };
-    const ids = alvos.map((l) => l.id);
-    const [itens, vinc, desc] = await Promise.all([
-      sbGetAllIn(sbGet, "solicitacoescompras_itens", "solicitacao_id", ids, "select=solicitacao_id,descricao_produto,quantidade,unidade"),
-      carregarVinculosApp(),
-      carregarDescartesVinculo(),
-    ]);
-    if (desc.erro) return { vinculadas: 0 };   // sem saber os descartes, não arrisca re-vincular o que foi desfeito
-    let funcPorUser = new Map();
-    try {
-      const us = await sbGet("usuarios", "select=id,id_funcionario_gsb&id_funcionario_gsb=not.is.null");
-      funcPorUser = new Map((us || []).map((u) => [String(u.id), u.id_funcionario_gsb]));
-    } catch (e) { /* segue só pelo nome do solicitante */ }
-    const itensPorSolic = {};
-    (itens || []).forEach((it) => (itensPorSolic[it.solicitacao_id] = itensPorSolic[it.solicitacao_id] || []).push(it));
-    const descartesPorApp = {};
-    desc.lista.forEach((d) => (descartesPorApp[String(d.id_app)] = descartesPorApp[String(d.id_app)] || new Set()).add(String(d.id_solicitacao_compra_gsb)));
-    const vinculos = vinc.linhas.slice();
-    const gsb = vinculoGsb.agruparCardsGsb(HIST_CACHE.data);
-    for (const l of alvos) {
-      const app = { ...l, itens: itensPorSolic[l.id] || [], id_funcionario_gsb: funcPorUser.get(String(l.user_id)) || null };
-      const cand = vinculoGsb.escolherAutoVinculo(app, vinculoGsb.candidatasParaApp(app, gsb,
-        { vinculosApp: vinculos, descartadosIds: descartesPorApp[String(l.id)] || new Set() }));
-      if (!cand || VINCULOS_DESFEITOS.has(`${l.id}|${cand.idSolicitacaoCompra}`)) continue;
-      const numero = vinculoGsb.normalizarNumeroSolicitacao(cand.numeroSolicitacao);
-      const idGsb = String(cand.idSolicitacaoCompra);
-      try {
-        await sbPatch("solicitacoescompras",
-          { status: permissaoLancada.LANCADA, numero_solicitacao_gsb: numero, id_solicitacao_compra_gsb: idGsb, comprador_nome: vinculoGsb.COMPRADOR_AUTOMATICO },
-          `id=eq.${encodeURIComponent(l.id)}&status=eq.pendente&numero_solicitacao_gsb=is.null&id_solicitacao_compra_gsb=is.null`);
-        const conf = await sbGet("solicitacoescompras", `id=eq.${encodeURIComponent(l.id)}&select=id,status,filial_sigla,filial_nome,numero_solicitacao_gsb,id_solicitacao_compra_gsb`);
-        const gravada = conf && conf[0];
-        if (gravada && String(gravada.id_solicitacao_compra_gsb) === idGsb) {
-          vinculadas++;
-          vinculos.push(gravada);   // a próxima pendente já vê esta candidata como usada
-        }
-      } catch (e) {
-        console.error("Auto-vínculo GSB: falha ao gravar uma solicitação (segue com as demais)");
-      }
-    }
-    return { vinculadas };
-  } catch (e) {
-    console.error("Auto-vínculo GSB não rodou:", (e && e.message ? e.message : "erro").slice(0, 120));
-    return { vinculadas };
-  } finally {
-    if (vinculadas > 0) {
-      invalidarVinculosApp();
-      CACHE_SOLICITACOES.limpar();
-      CACHE_HIST_VINCULOS.limpar();
-      console.log(`Auto-vínculo GSB: ${vinculadas} solicitação(ões) vinculada(s) e marcada(s) como lançada`);
-    }
-    AUTO_VINCULO.rodando = false;
-  }
 }
 
 // GET /solicitacoes: cache de 20 s por escopo (chave = id do usuário em "Minhas" ou "todas"),
@@ -1011,7 +784,6 @@ const servidor = http.createServer(async (req, res) => {
   const invalidar = [];
   if (req.method === "POST" && p === "/login") invalidar.push(SESSOES);
   if (req.method === "POST" && p === "/gsb/atualizar-cache") invalidar.push(DETALHE_PEDIDO, TIPOS_COBRANCA);
-  if (req.method === "POST" && p === "/gsb/atualizar-cache") invalidar.push(INDICE_GSB, ORIGENS_PEDIDO);   // índice leve do GSB (vínculo)
   if ((req.method === "PUT" || req.method === "DELETE") && p.startsWith("/admin/usuarios/")) invalidar.push(SESSOES);
   if (req.method !== "GET" && req.method !== "OPTIONS" &&
       (p.startsWith("/solicitacoes") || p.startsWith("/anexos") || p === "/gsb/vinculo-solicitacao")) invalidar.push(CACHE_SOLICITACOES);
@@ -1217,21 +989,8 @@ const servidor = http.createServer(async (req, res) => {
             `id=in.(${ids.join(",")})&select=id,status,filial_sigla,filial_nome,numero_solicitacao_gsb,id_solicitacao_compra_gsb,user_id,data_solicitacao,criado_em${filtroUser}`)) || [];
           const visiveis = linhas.filter((l) => (!somenteMeus || String(l.user_id) === String(user.id))
             && (!filial || vinculoGsb.filialDoApp(l) === filial));
-          // vínculos só com nº (legados): classificados no índice do GSB (reserva segura); duplicidades no app
-          const [alertasPorApp, vincApp] = await Promise.all([
-            alertasVinculosLegados(visiveis).catch(() => ({})),
-            carregarVinculosApp().catch(() => ({ linhas: [] })),
-          ]);
-          const duplicidadesPorApp = {};
-          visiveis.filter(vinculoGsb.temVinculo).forEach((l) => {
-            const d = avisoDuplicidadeDe(vincApp.linhas, { idApp: l.id, numeroSolicitacao: l.numero_solicitacao_gsb,
-              idSolicitacaoCompra: l.id_solicitacao_compra_gsb, filialSigla: vinculoGsb.filialDoApp(l) });
-            if (d) duplicidadesPorApp[String(l.id)] = d;
-          });
           const r = await historicoNoCard.montarHistoricoVinculos({
             linhasApp: visiveis,
-            alertasPorApp,
-            duplicidadesPorApp,
             cards: HIST_CACHE.data,
             cacheCarregado,
             hojeIso: formatarDataISO(new Date()),
@@ -1312,48 +1071,12 @@ const servidor = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, idA: par.idA, idB: par.idB });
     }
 
-    // ── VÍNCULO PEDIDO DO APP ↔ SOLICITAÇÃO DO GSB ──
-    // Lista (sem idApp): admin, ou `pode_marcar_lancada` (só a filial dele). Modal (?idApp=): quem vê a solicitação.
+    // ── VÍNCULO PEDIDO DO APP ↔ SOLICITAÇÃO DO GSB (só admin) ──
     if (req.method === "GET" && p === "/gsb/vinculo-candidatas") {
       const user = await getSession(req);
       if (!user) return json(res, 401, { error: "Não autenticado" });
-      if (parsed.query.idApp != null && parsed.query.idApp !== "") {
-        const idApp = vinculoGsb.validarIdApp(parsed.query.idApp);
-        if (!idApp) return json(res, 400, { error: "idApp inválido." });
-        try {
-          const pedido = await buscarPedidoApp(idApp);
-          if (!pedido || (escopoSomenteMeus(user, parsed.query) && String(pedido.user_id) !== String(user.id))) {
-            return json(res, 404, { error: "Solicitação não encontrada." });
-          }
-          if (!permissaoLancada.ehPendente(pedido.status) && !permissaoLancada.ehLancada(pedido.status)) {
-            return json(res, 409, { error: "Só solicitações pendentes ou lançadas podem ser vinculadas ao GSB." });
-          }
-          if (!HIST_CACHE.atualizadoEm) {
-            atualizarHistorico();
-            return json(res, 200, { ok: true, idApp, candidatas: [], carregando: true, atualizadoEm: null });
-          }
-          const [itens, vinc, desc, dono] = await Promise.all([
-            sbGet("solicitacoescompras_itens", `solicitacao_id=eq.${encodeURIComponent(idApp)}&select=descricao_produto,quantidade,unidade`),
-            carregarVinculosApp().catch(() => ({ linhas: [] })),
-            carregarDescartesVinculo(),
-            pedido.user_id != null
-              ? sbGet("usuarios", `id=eq.${encodeURIComponent(pedido.user_id)}&select=id_funcionario_gsb`).catch(() => null)
-              : null,
-          ]);
-          const app = { ...pedido, itens: itens || [], id_funcionario_gsb: (dono && dono[0] && dono[0].id_funcionario_gsb) || null };
-          const descartados = new Set(desc.lista.filter((d) => String(d.id_app) === idApp).map((d) => String(d.id_solicitacao_compra_gsb)));
-          const candidatas = vinculoGsb.candidatasParaSolicitacaoModal(app, HIST_CACHE.data,
-            { vinculosApp: vinc.linhas, descartadosIds: descartados });
-          return json(res, 200, { ok: true, idApp, candidatas, carregando: false, atualizadoEm: HIST_CACHE.atualizadoEm,
-            janela: { diasAntes: vinculoGsb.MODAL_DIAS_ANTES, diasDepois: vinculoGsb.MODAL_DIAS_DEPOIS } });
-        } catch (e) {
-          console.error("Falha ao montar candidatas de vínculo GSB (modal)");
-          return json(res, 502, { error: "Não foi possível buscar as candidatas do GSB agora." });
-        }
-      }
-      if (!user.admin && user.pode_marcar_lancada !== true) return json(res, 403, { error: "Somente admin" });
-      const filialPedida = user.admin ? String(parsed.query.filial || "").toUpperCase() : String(user.filial || "").replace(/\s+/g, "").toUpperCase();
-      if (!user.admin && !FILIAIS_PERMITIDAS.includes(filialPedida)) return json(res, 403, { error: "Sem filial definida para marcar lançada." });
+      if (!user.admin) return json(res, 403, { error: "Somente admin" });
+      const filialPedida = String(parsed.query.filial || "").toUpperCase();
       const janela = { diasAntes: vinculoGsb.JANELA_DIAS_ANTES, diasDepois: vinculoGsb.JANELA_DIAS_DEPOIS };
       const desc = await carregarDescartesVinculo();
       const base = { descarteDisponivel: !desc.tabelaAusente, janela };
@@ -1364,9 +1087,8 @@ const servidor = http.createServer(async (req, res) => {
       if (Date.now() - new Date(HIST_CACHE.atualizadoEm).getTime() > 30 * 60 * 1000) atualizarHistorico();
       try {
         const cabecalhos = (await buscarCabecalhosSolicitacoes(sbGet, {})) || [];
-        const vinculadas = cabecalhos.filter(vinculoGsb.temVinculo);   // não exclui: anota jaVinculadaAosApps
-        const alvos = cabecalhos.filter((c) => (permissaoLancada.ehLancada(c.status) || permissaoLancada.ehPendente(c.status))
-          && !vinculoGsb.temVinculo(c)
+        const ligados = vinculoGsb.ligadosDoApp(cabecalhos.filter(vinculoGsb.temVinculo));
+        const alvos = cabecalhos.filter((c) => c.status === "lançada" && !vinculoGsb.temVinculo(c)
           && (!FILIAIS_PERMITIDAS.includes(filialPedida) || vinculoGsb.filialDoApp(c) === filialPedida));
         const ids = alvos.map((c) => c.id);
         const itens = ids.length
@@ -1383,7 +1105,7 @@ const servidor = http.createServer(async (req, res) => {
         const candidatas = {};
         alvos.forEach((c) => {
           const lista = vinculoGsb.candidatasParaApp({ ...c, itens: itensPorSolic[c.id] || [] }, gsb,
-            { vinculosApp: vinculadas, descartadosIds: descartesPorApp[String(c.id)] || new Set() });
+            { ligadosIds: ligados, descartadosIds: descartesPorApp[String(c.id)] || new Set() });
           if (lista.length) candidatas[String(c.id)] = lista;
         });
         return json(res, 200, { candidatas, ...base, atualizadoEm: HIST_CACHE.atualizadoEm });
@@ -1396,7 +1118,7 @@ const servidor = http.createServer(async (req, res) => {
     if (req.method === "PUT" && p === "/gsb/vinculo-solicitacao") {
       const user = await getSession(req);
       if (!user) return json(res, 401, { error: "Não autenticado" });
-      if (!user.admin && user.pode_marcar_lancada !== true) return json(res, 403, { error: "Somente admin" });
+      if (!user.admin) return json(res, 403, { error: "Somente admin" });
       const body = await readBody(req);
       const idApp = vinculoGsb.validarIdApp(body.idApp);
       const idGsb = vinculoGsb.validarIdGsb(body.idSolicitacaoCompra);
@@ -1405,15 +1127,10 @@ const servidor = http.createServer(async (req, res) => {
         atualizarHistorico();
         return json(res, 503, { error: "O Histórico do GSB ainda está carregando. Tente de novo em instantes.", codigo: "HISTORICO_CARREGANDO" });
       }
-      let avisoDuplicidade = null, marcouLancada = false;
       try {
         const pedido = await buscarPedidoApp(idApp);
         if (!pedido) return json(res, 404, { error: "Pedido do app não encontrado." });
-        if (!permissaoLancada.podeAlterarLancada(user, pedido)) return json(res, 403, { error: "Sem permissão para vincular solicitações desta filial." });
-        const pendente = permissaoLancada.ehPendente(pedido.status);
-        if (!pendente && !permissaoLancada.ehLancada(pedido.status)) {
-          return json(res, 409, { error: "Só solicitações pendentes ou lançadas podem ser vinculadas ao GSB." });
-        }
+        if (pedido.status !== "lançada") return json(res, 409, { error: "Só pedidos lançados podem ser vinculados ao GSB." });
         if (vinculoGsb.temVinculo(pedido)) {
           return json(res, 409, { error: `Esse pedido já está vinculado ao GSB nº ${pedido.numero_solicitacao_gsb || pedido.id_solicitacao_compra_gsb}. Desfaça o vínculo antes.` });
         }
@@ -1423,14 +1140,13 @@ const servidor = http.createServer(async (req, res) => {
         if (filialApp && g.filialSigla && filialApp !== g.filialSigla) {
           return json(res, 409, { error: "A solicitação do GSB é de outra filial." });
         }
-        // mesma solicitação GSB em outro pedido do app: permitido, só avisa
-        avisoDuplicidade = await avisoDuplicidadeVinculo({ idApp, numeroSolicitacao: g.numeroSolicitacao,
-          idSolicitacaoCompra: g.idSolicitacaoCompra, filialSigla: filialApp || g.filialSigla });
-        const upd = { numero_solicitacao_gsb: vinculoGsb.normalizarNumeroSolicitacao(g.numeroSolicitacao), id_solicitacao_compra_gsb: g.idSolicitacaoCompra };
-        if (pendente) Object.assign(upd, { status: permissaoLancada.LANCADA, id_comprador: user.id, comprador_nome: user.nome || null });
-        await sbPatch("solicitacoescompras", upd,
-          `id=eq.${encodeURIComponent(idApp)}&numero_solicitacao_gsb=is.null&id_solicitacao_compra_gsb=is.null`);
-        marcouLancada = pendente;
+        invalidarVinculosApp();   // confere com dados frescos
+        const v = await carregarVinculosApp();
+        const ligado = vinculoGsb.pedidoLigadoAoGsb(v.linhas, g);
+        if (ligado) return json(res, 409, { error: `Essa solicitação do GSB já está vinculada ao pedido nº ${ligado.numeroApp} do app.` });
+        await sbPatch("solicitacoescompras",
+          { numero_solicitacao_gsb: vinculoGsb.normalizarNumeroSolicitacao(g.numeroSolicitacao), id_solicitacao_compra_gsb: g.idSolicitacaoCompra },
+          `id=eq.${encodeURIComponent(idApp)}`);
       } catch (e) {
         console.error("Falha ao gravar vínculo com o GSB");
         return json(res, 502, { error: "Não foi possível gravar o vínculo agora." });
@@ -1439,43 +1155,27 @@ const servidor = http.createServer(async (req, res) => {
       try { await sbDelete(vinculoGsb.TABELA_DESCARTES, filtroDescarte(idApp, idGsb)); } catch (e) { /* tabela ausente ou falha: sem descarte a apagar */ }
       invalidarDescartesVinculo();
       const g = vinculoGsb.agruparCardsGsb(HIST_CACHE.data).find((x) => x.idSolicitacaoCompra === idGsb);
-      return json(res, 200, { ok: true, idApp, idSolicitacaoCompra: idGsb, numeroSolicitacao: g ? g.numeroSolicitacao : (body.numeroSolicitacao ?? null),
-        ...(marcouLancada ? { status: permissaoLancada.LANCADA } : {}), ...(avisoDuplicidade ? { avisoDuplicidade } : {}) });
+      return json(res, 200, { ok: true, idApp, idSolicitacaoCompra: idGsb, numeroSolicitacao: g ? g.numeroSolicitacao : (body.numeroSolicitacao ?? null) });
     }
 
     if (req.method === "DELETE" && p === "/gsb/vinculo-solicitacao") {
       const user = await getSession(req);
       if (!user) return json(res, 401, { error: "Não autenticado" });
-      if (!user.admin && user.pode_marcar_lancada !== true) return json(res, 403, { error: "Somente admin" });
+      if (!user.admin) return json(res, 403, { error: "Somente admin" });
       const body = await readBody(req);
       const idApp = vinculoGsb.validarIdApp(parsed.query.idApp ?? body.idApp);
       if (!idApp) return json(res, 400, { error: "Informe o pedido do app (idApp)." });
-      let voltouPendente = false;
       try {
         const pedido = await buscarPedidoApp(idApp);
         if (!pedido) return json(res, 404, { error: "Pedido do app não encontrado." });
-        if (!permissaoLancada.podeAlterarLancada(user, pedido)) return json(res, 403, { error: "Sem permissão para desfazer vínculos desta filial." });
-        const voltarPendente = parsed.query.voltarPendente === "1" || parsed.query.voltarPendente === "true" || body.voltarPendente === true;
-        voltouPendente = pedido.comprador_nome === vinculoGsb.COMPRADOR_AUTOMATICO || voltarPendente;
-        const upd = { numero_solicitacao_gsb: null, id_solicitacao_compra_gsb: null };
-        if (voltouPendente) Object.assign(upd, { status: permissaoLancada.PENDENTE, comprador_nome: null });
-        await sbPatch("solicitacoescompras", upd, `id=eq.${encodeURIComponent(idApp)}`);
-        // best-effort: o auto-vínculo não volta a ligar a mesma solicitação GSB que acabou de ser desfeita
-        const idGsbAntigo = vinculoGsb.validarIdGsb(pedido.id_solicitacao_compra_gsb);
-        if (idGsbAntigo) {
-          VINCULOS_DESFEITOS.add(`${idApp}|${idGsbAntigo}`);
-          try {
-            await sbInsert(vinculoGsb.TABELA_DESCARTES, { id_app: idApp, id_solicitacao_compra_gsb: idGsbAntigo,
-              descartado_por_id: user.id == null ? null : String(user.id), descartado_por_nome: user.nome || null });
-          } catch (e) { /* tabela ausente ou já descartado: segue */ }
-        }
+        await sbPatch("solicitacoescompras", { numero_solicitacao_gsb: null, id_solicitacao_compra_gsb: null }, `id=eq.${encodeURIComponent(idApp)}`);
       } catch (e) {
         console.error("Falha ao desfazer vínculo com o GSB");
         return json(res, 502, { error: "Não foi possível desfazer o vínculo agora." });
       }
       invalidarVinculosApp();
       invalidarDescartesVinculo();
-      return json(res, 200, { ok: true, ...(voltouPendente ? { status: permissaoLancada.PENDENTE } : {}) });
+      return json(res, 200, { ok: true });
     }
 
     if (req.method === "PUT" && p === "/gsb/vinculo-descarte") {
@@ -2002,38 +1702,24 @@ const servidor = http.createServer(async (req, res) => {
       const body = await readBody(req);
       // Marcar/desmarcar lançada (e nº GSB junto com "lançada"): admin, ou `pode_marcar_lancada` na mesma filial.
       // Só lê a linha quando o status pedido é lançada/pendente; o 403 sai antes de qualquer gravação.
-      let linhaAtual = null;
       if (permissaoLancada.corpoPodeEnvolverLancada(body)) {
         // mesmo filtro do sbPatch abaixo: confere exatamente as linhas que seriam gravadas
-        const linhas = await sbGet("solicitacoescompras", `id=eq.${id}&select=id,status,filial_sigla,filial_nome,data_solicitacao,criado_em`);
+        const linhas = await sbGet("solicitacoescompras", `id=eq.${id}&select=id,status,filial_sigla,filial_nome`);
         const alvos = Array.isArray(linhas) && linhas.length ? linhas : [null];
-        // marcar/desmarcar lançada, ou editar o vínculo GSB de solicitação lançada: admin ou pode_marcar_lancada (mesma filial)
-        const negado = alvos.some((l) => (permissaoLancada.exigePermissaoLancada(l ? l.status : null, body)
-          || permissaoLancada.exigePermissaoVinculo(l ? l.status : null, body))
+        const negado = alvos.some((l) => permissaoLancada.exigePermissaoLancada(l ? l.status : null, body)
           && !permissaoLancada.podeAlterarLancada(user, l));
         if (negado) return json(res, 403, { error: "Sem permissão para marcar/desmarcar lançada" });
-        linhaAtual = alvos[0];
       }
       const upd = {};
       if (body.status) upd.status = body.status;
       if (body.id_comprador) { upd.id_comprador = body.id_comprador; upd.comprador_nome = user.nome; }
-      let aviso = null;
-      if (permissaoLancada.corpoAlteraVinculo(body)) {
-        // id (1 clique no modal) ou nº digitado: validado e classificado no GSB antes de gravar (lib/vinculoGsb)
-        const r = await resolverVinculoSolicitacao(linhaAtual, body);
-        if (r.status) return json(res, r.status, r.erro);
-        Object.assign(upd, r.upd);
-        aviso = r.aviso || null;
+      if (body.numero_solicitacao_gsb) {
+        const numGsb = vinculoGsb.normalizarNumeroSolicitacao(body.numero_solicitacao_gsb);
+        if (numGsb) upd.numero_solicitacao_gsb = numGsb;
       }
+      if (body.id_solicitacao_compra_gsb) upd.id_solicitacao_compra_gsb = body.id_solicitacao_compra_gsb;
       await sbPatch("solicitacoescompras", upd, `id=eq.${id}`);
-      let avisoDuplicidade = null;
-      if (upd.numero_solicitacao_gsb) {
-        avisoDuplicidade = await avisoDuplicidadeVinculo({ idApp: id, numeroSolicitacao: upd.numero_solicitacao_gsb,
-          idSolicitacaoCompra: upd.id_solicitacao_compra_gsb, filialSigla: vinculoGsb.filialDoApp(linhaAtual || {}) });
-      }
-      return json(res, 200, { ok: true, ...(upd.numero_solicitacao_gsb ? { numero_solicitacao_gsb: upd.numero_solicitacao_gsb,
-        id_solicitacao_compra_gsb: upd.id_solicitacao_compra_gsb || null } : {}),
-        ...(aviso ? { aviso } : {}), ...(avisoDuplicidade ? { avisoDuplicidade } : {}) });
+      return json(res, 200, { ok: true });
     }
 
     if (req.method === "DELETE" && p.startsWith("/solicitacoes/")) {
