@@ -259,3 +259,44 @@ test("caso real 49489 HBA: app gravou \"049489\" (sem id) e casa com o card GSB 
   const hgo = app({ numero_solicitacao_gsb: "49481", id_solicitacao_compra_gsb: null });
   assert.deepStrictEqual(h.cardsDoVinculo([card("46541", { numeroSolicitacao: "49481" })], hgo).map((c) => c.idSolicitacaoCompra), ["46541"]);
 });
+
+// ── vínculo sem id: número de solicitação × número de pedido ──
+test("sem id, nº de pedido: casa pelo numeroPedido exato (123-pX e pedido-…), não pela solicitação antiga", () => {
+  const linha = app({ id: 801, data_solicitacao: "2026-10-02", numero_solicitacao_gsb: "PEDIDO 41450", id_solicitacao_compra_gsb: null });
+  const cards = [
+    card("39001", { numeroSolicitacao: "41450", dataSolicitacao: "2025-05-10" }),                          // solicitação antiga, mesmo nº
+    card("48000-p1", { numeroSolicitacao: "48900", dataSolicitacao: "2026-10-01", numeroPedido: "41450", dataPedido: "2026-10-05" }),
+    card("48000-p2", { numeroSolicitacao: "48900", dataSolicitacao: "2026-10-01", numeroPedido: "41451", dataPedido: "2026-10-05" }),
+    card("pedido-41450", { avulso: true, numeroSolicitacao: null, numeroPedido: "41450", dataPedido: "2026-10-06" }),
+    card("pedido-141450", { avulso: true, numeroSolicitacao: null, numeroPedido: "141450", dataPedido: "2026-10-06" }), // substring
+    card("48001-p1", { filialSigla: "HBA", numeroPedido: "41450", dataPedido: "2026-10-05" }),             // outra filial
+  ];
+  assert.deepStrictEqual(h.cardsDoVinculo(cards, linha).map((c) => c.idSolicitacaoCompra), ["48000-p1", "pedido-41450"]);
+  const r = h.resumosParaApp(cards, [linha]);
+  assert.strictEqual(r.resumos["801"].tipoNumeroGsb, "pedido");
+  assert.deepStrictEqual(r.resumos["801"].pedidos.map((p) => p.numeroPedido), ["41450", "41450"]);
+});
+
+test("sem id, nº de solicitação: continua casando por numeroSolicitacao exato; com id não ganha tipo", () => {
+  const linha = app({ id: 802, numero_solicitacao_gsb: "49608", id_solicitacao_compra_gsb: null });
+  const cards = [card("47000", { numeroSolicitacao: "49608" }), card("47001", { numeroSolicitacao: "149608" }),
+    card("47002", { numeroSolicitacao: "4960" }), card("47003-p1", { numeroSolicitacao: "1", numeroPedido: "49608" })];
+  assert.deepStrictEqual(h.cardsDoVinculo(cards, linha).map((c) => c.idSolicitacaoCompra), ["47000"]);
+  const r = h.resumosParaApp(cards, [linha, app({ id: 803 })]);
+  assert.strictEqual(r.resumos["802"].tipoNumeroGsb, "solicitacao");
+  assert.strictEqual(r.resumos["803"], undefined); // id 123 não está nos cards
+  const comId = h.resumosParaApp([card("123")], [app({ id: 804 })]);
+  assert.ok(!("tipoNumeroGsb" in comId.resumos["804"]));
+});
+
+test("fallback: nº de pedido fora do cache é identificado e casado com os cards da janela extra", async () => {
+  const linha = app({ id: 805, data_solicitacao: "2025-03-01", criado_em: "2025-03-01", numero_solicitacao_gsb: "38000", id_solicitacao_compra_gsb: null });
+  const extra = [card("30000", { numeroSolicitacao: "38000", dataSolicitacao: "2023-06-01" }),
+    card("36000-p1", { numeroSolicitacao: "40100", dataSolicitacao: "2025-02-27", numeroPedido: "38000", dataPedido: "2025-03-03" })];
+  const out = await h.montarHistoricoVinculos({ linhasApp: [linha], cards: [], cacheCarregado: true,
+    buscarJanela: async () => extra, hojeIso: "2026-12-18", podeVerFinanceiro: true });
+  assert.deepStrictEqual(Object.keys(out.resumos), ["805"]);
+  assert.strictEqual(out.resumos["805"].tipoNumeroGsb, "pedido");
+  assert.deepStrictEqual(out.resumos["805"].pedidos.map((p) => p.numeroPedido), ["38000"]);
+  assert.deepStrictEqual(out.naoEncontrados, []);
+});

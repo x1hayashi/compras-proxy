@@ -239,3 +239,67 @@ test("gravação do vínculo normaliza o nº (PUT /solicitacoes/… e PUT /gsb/v
   assert.match(fonte, /vinculoGsb\.normalizarNumeroSolicitacao\(body\.numero_solicitacao_gsb\)/);
   assert.doesNotMatch(fonte, /upd\.numero_solicitacao_gsb = body\.numero_solicitacao_gsb/);
 });
+
+// ── nº GSB: extração/validação, lançada sem número e tipo (solicitação × pedido) ──
+const { numeroGsbValidoParaLancada } = require("../lib/permissaoLancada");
+
+test("extrairNumeroGsb: só dígitos ou texto com UM grupo de dígitos; zeros à esquerda saem", () => {
+  assert.strictEqual(v.extrairNumeroGsb("49608"), "49608");
+  assert.strictEqual(v.extrairNumeroGsb("049489"), "49489");
+  assert.strictEqual(v.extrairNumeroGsb(" PEDIDO 43317 "), "43317");
+  assert.strictEqual(v.extrairNumeroGsb("cotacao: 6889"), "6889");
+  assert.strictEqual(v.extrairNumeroGsb("BOVENAU"), "");
+  assert.strictEqual(v.extrairNumeroGsb(""), "");
+  assert.strictEqual(v.extrairNumeroGsb("   "), "");
+  assert.strictEqual(v.extrairNumeroGsb(null), "");
+  assert.strictEqual(v.extrairNumeroGsb("PEDIDO 43303 E 43304"), "");
+  assert.strictEqual(v.LIMIAR_SOLICITACAO, 43500);
+});
+
+test("numeroGsbValidoParaLancada: corpo ou linha precisa ter nº válido", () => {
+  const semNumero = { id: 1, numero_solicitacao_gsb: null, id_solicitacao_compra_gsb: null };
+  assert.strictEqual(numeroGsbValidoParaLancada(undefined, semNumero), false);
+  assert.strictEqual(numeroGsbValidoParaLancada("   ", semNumero), false);
+  assert.strictEqual(numeroGsbValidoParaLancada("BOVENAU", { numero_solicitacao_gsb: "BOVENAU" }), false);
+  assert.strictEqual(numeroGsbValidoParaLancada("PEDIDO 43303 E 43304", semNumero), false);
+  assert.strictEqual(numeroGsbValidoParaLancada(undefined, null), false);
+  assert.strictEqual(numeroGsbValidoParaLancada("49608", semNumero), true);
+  assert.strictEqual(numeroGsbValidoParaLancada("PEDIDO 43317", null), true);
+  assert.strictEqual(numeroGsbValidoParaLancada(undefined, { numero_solicitacao_gsb: "049489" }), true);
+  assert.strictEqual(numeroGsbValidoParaLancada(undefined, { id_solicitacao_compra_gsb: "46549" }), true);
+});
+
+test("PUT /solicitacoes/:id: 400 sem nº GSB ao marcar lançada, depois do 403 e antes do sbPatch", () => {
+  const fonte = fs.readFileSync(path.join(__dirname, "..", "index.js"), "utf8");
+  const ini = fonte.indexOf('if (req.method === "PUT" && p.startsWith("/solicitacoes/"))');
+  const bloco = fonte.slice(ini, fonte.indexOf('if (req.method === "DELETE" && p.startsWith("/solicitacoes/"))', ini));
+  assert.ok(bloco.includes("numero_solicitacao_gsb,id_solicitacao_compra_gsb"));
+  const i403 = bloco.indexOf("json(res, 403"), i400 = bloco.indexOf("json(res, 400"), iPatch = bloco.indexOf("sbPatch(");
+  assert.ok(i403 > 0 && i400 > i403 && iPatch > i400);
+  assert.ok(bloco.includes("numeroGsbValidoParaLancada(body.numero_solicitacao_gsb"));
+});
+
+test("identificarTipoNumeroGsb: limiar, cards próximos e padrão pedido", () => {
+  assert.strictEqual(v.identificarTipoNumeroGsb("49608", []), "solicitacao");
+  assert.strictEqual(v.identificarTipoNumeroGsb("PEDIDO 43317", []), "pedido");
+  assert.strictEqual(v.identificarTipoNumeroGsb("BOVENAU", []), null);
+  assert.strictEqual(v.identificarTipoNumeroGsb("", []), null);
+  // 41450: solicitação antiga (2025) e pedido de 2026; app em 2026 → pedido
+  const cards = [
+    { idSolicitacaoCompra: "39001", numeroSolicitacao: "41450", dataSolicitacao: "2025-05-10", filialSigla: "HGO" },
+    { idSolicitacaoCompra: "48000-p1", numeroSolicitacao: "48900", dataSolicitacao: "2026-10-01",
+      numeroPedido: "41450", dataPedido: "2026-10-05", filialSigla: "HGO" },
+  ];
+  assert.strictEqual(v.identificarTipoNumeroGsb("41450", cards, { filialSigla: "HGO", dataRef: "2026-10-02" }), "pedido");
+  // perto da solicitação antiga → solicitação
+  assert.strictEqual(v.identificarTipoNumeroGsb("41450", cards, { filialSigla: "HGO", dataRef: "2025-05-09" }), "solicitacao");
+  // outra filial: ignora os cards → padrão pedido
+  assert.strictEqual(v.identificarTipoNumeroGsb("41450", cards, { filialSigla: "HBA", dataRef: "2025-05-09" }), "pedido");
+  // abaixo do limiar sem card próximo → pedido
+  assert.strictEqual(v.identificarTipoNumeroGsb("41450", cards, { filialSigla: "HGO", dataRef: "2024-01-01" }), "pedido");
+  // substring não conta
+  assert.strictEqual(v.identificarTipoNumeroGsb("4145", cards, { filialSigla: "HGO", dataRef: "2025-05-09" }), "pedido");
+  // pedido-… avulso conta como pedido; sem dataRef basta existir
+  assert.strictEqual(v.identificarTipoNumeroGsb("6889", [{ idSolicitacaoCompra: "pedido-6889", avulso: true, numeroPedido: "6889", filialSigla: "HGO" }]), "pedido");
+  assert.strictEqual(v.identificarTipoNumeroGsb("6889", [{ idSolicitacaoCompra: "100", numeroSolicitacao: "6889", filialSigla: "HGO" }]), "solicitacao");
+});

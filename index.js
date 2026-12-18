@@ -1704,11 +1704,16 @@ const servidor = http.createServer(async (req, res) => {
       // Só lê a linha quando o status pedido é lançada/pendente; o 403 sai antes de qualquer gravação.
       if (permissaoLancada.corpoPodeEnvolverLancada(body)) {
         // mesmo filtro do sbPatch abaixo: confere exatamente as linhas que seriam gravadas
-        const linhas = await sbGet("solicitacoescompras", `id=eq.${id}&select=id,status,filial_sigla,filial_nome`);
+        const linhas = await sbGet("solicitacoescompras", `id=eq.${id}&select=id,status,filial_sigla,filial_nome,numero_solicitacao_gsb,id_solicitacao_compra_gsb`);
         const alvos = Array.isArray(linhas) && linhas.length ? linhas : [null];
         const negado = alvos.some((l) => permissaoLancada.exigePermissaoLancada(l ? l.status : null, body)
           && !permissaoLancada.podeAlterarLancada(user, l));
         if (negado) return json(res, 403, { error: "Sem permissão para marcar/desmarcar lançada" });
+        // Marcar lançada exige nº GSB válido (do corpo ou já salvo na linha); senão 400 sem gravar nada.
+        if (permissaoLancada.ehLancada(body.status)
+          && alvos.some((l) => !permissaoLancada.numeroGsbValidoParaLancada(body.numero_solicitacao_gsb, l))) {
+          return json(res, 400, { error: permissaoLancada.ERRO_SEM_NUMERO_GSB });
+        }
       }
       const upd = {};
       if (body.status) upd.status = body.status;
